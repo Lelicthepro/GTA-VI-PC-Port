@@ -58,6 +58,22 @@ e um processador mais novo, o teto sobe.
 
 ## Como instalar e jogar
 
+### Jeito fácil (sem compilar)
+
+1. Em **[Releases](../../releases)** (à direita na página do GitHub), baixe o **`VIctory-Poors-Edition-...-windows.zip`**.
+2. **Antes de extrair**: botão direito no ZIP → **Propriedades** → marque **"Desbloquear"** → OK. Extraia numa pasta **sem
+   acentos**, por exemplo `C:\Jogos\VIctory-Poors`.
+3. Dê dois cliques em **`Jogar-VIctory-Poors.cmd`**. Na primeira vez abre uma janela: **escolha o `Game.exe`** (ou
+   `game_scarlett_master.exe`) do **seu** dump. Ele baixa sozinho o Direct3D 12 novo da Microsoft e o FSR da AMD.
+4. Se aparecer erro de **`VCRUNTIME140.dll`**, instale o
+   [Visual C++ Redistributable x64 da Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe) e abra de novo.
+5. Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações → Executar assim mesmo** (é o nosso
+   `.cmd`; o código está todo aqui no repositório).
+
+O resto (controle, primeira partida, save) está nos passos de baixo, a partir do 4.
+
+### Compilando você mesmo
+
 1. Instale o [Rust](https://rustup.rs) (o instalador padrão, `rustup-init.exe`, opção 1) e as
    [Ferramentas de Build do Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) marcando
    **"Desenvolvimento para desktop com C++"**. Reinicie o PC depois.
@@ -69,8 +85,9 @@ e um processador mais novo, o teto sobe.
    ```
    cargo build --release -p victory
    ```
-4. Dê dois cliques em **`Jogar-VIctory-Poors.cmd`** e, quando ele pedir, **arraste o `Game.exe`** (ou
-   `game_scarlett_master.exe`) do **seu** dump para a janela e aperte Enter. O caminho fica salvo para as próximas vezes.
+4. Dê dois cliques em **`Jogar-VIctory-Poors.cmd`** e, na janela que abrir, **escolha o `Game.exe`** (ou
+   `game_scarlett_master.exe`) do **seu** dump. O caminho fica salvo para as próximas vezes (apague `caminho-do-jogo.txt`
+   para trocar).
    - Na primeira vez ele baixa sozinho, direto de quem fez, conferindo o SHA-256: o **Direct3D 12 novo da Microsoft** (Agility
      SDK, ~22 MB; **sem ele o Windows 10 fecha o jogo em segundos**) e o **FSR de PC da AMD** (~90 MB).
    - A primeira abertura de um `victory.exe` novo pode reiniciar sozinha uma vez (prepara o cache de pipelines).

@@ -1,0 +1,35 @@
+VIctory Poor's Edition - GTA VI (dump de Xbox Series) num PC de pobre
+======================================================================
+
+NAO TEM NENHUM ARQUIVO DO JOGO AQUI. Voce precisa do SEU proprio dump.
+
+COMO JOGAR
+1. Antes de extrair o ZIP: botao direito nele -> Propriedades -> marque "Desbloquear" -> OK.
+   Extraia numa pasta sem acentos (ex.: C:\Jogos\VIctory-Poors).
+2. Dois cliques em Jogar-VIctory-Poors.cmd.
+3. Na primeira vez abre uma janela: escolha o Game.exe (ou game_scarlett_master.exe) do seu dump.
+   Ele baixa sozinho, uma vez so: o Direct3D 12 novo da Microsoft (~22 MB) e o FSR da AMD (~90 MB).
+4. Jogue com controle de Xbox. Nas telas iniciais aperte A.
+
+SE DER PROBLEMA
+- Erro de VCRUNTIME140.dll: instale o Visual C++ Redistributable x64
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+- "O Windows protegeu o computador": Mais informacoes -> Executar assim mesmo.
+- O jogo fecha em segundos no Windows 10: o Direct3D 12 novo nao baixou; rode de novo com internet.
+
+DICAS
+- Feche navegador, Discord, Steam e o que puder antes: a RAM e a placa contam.
+- As primeiras partidas travam mais (compilando shaders); melhora depois.
+- Nao pule cutscene no prologo.
+- F6 liga/desliga o modo SEM SOMBRA. F1 abre o menu da camada.
+- Faca copia do save de vez em quando: %LOCALAPPDATA%\VIctory\data\7952987A\saves
+
+REQUISITOS
+- Windows 10/11 64 bits; placa DirectX 12 Ultimate (AMD RX 6000 ou mais nova, NVIDIA RTX 20 ou mais nova).
+- 8 GB de placa no minimo; 16 GB de RAM (32 recomendado).
+
+Testado num RX 6600 8 GB + Ryzen 5 5600G + 16 GB: 8-15 fps na rua, 15-20 em lugar fechado.
+Versao experimental: a placa de 8 GB ainda enche na cidade (as vezes 1-2 fps, sobretudo depois do mapa).
+
+Codigo, detalhes e creditos: no GitHub do projeto (README.md). Licenca GPL-3.0-or-later (LICENSE).
+Para reportar: mande o log mais novo de %LOCALAPPDATA%\victory\logs

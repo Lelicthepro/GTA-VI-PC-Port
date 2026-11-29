@@ -1,13 +1,17 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 rem VIctory Poor's Edition: GTA VI (dump de Xbox Series) num PC de placa de 8 GB e 16 GB de RAM.
-rem Uso: arraste o Game.exe (ou game_scarlett_master.exe) do SEU dump em cima deste arquivo, ou abra e informe o caminho.
+rem Uso: dois cliques; na primeira vez escolha o Game.exe (ou game_scarlett_master.exe) do SEU dump na janela que abrir.
 rem O caminho fica salvo em caminho-do-jogo.txt nesta pasta (apague o arquivo para trocar).
 set "AQUI=%~dp0"
 set "JOGO=%~1"
 if not defined JOGO if exist "%AQUI%caminho-do-jogo.txt" set /p JOGO=<"%AQUI%caminho-do-jogo.txt"
 if not defined JOGO (
-  echo Arraste o Game.exe ^(ou game_scarlett_master.exe^) do seu dump para esta janela e aperte Enter:
+  echo Escolha o Game.exe ^(ou game_scarlett_master.exe^) do SEU dump na janela que vai abrir...
+  for /f "usebackq delims=" %%i in (`powershell -NoProfile -STA -ExecutionPolicy Bypass -File "%AQUI%scripts\escolher-jogo.ps1"`) do set "JOGO=%%i"
+)
+if not defined JOGO (
+  echo Nao escolheu nada. Arraste o Game.exe do seu dump para esta janela e aperte Enter:
   set /p JOGO=
 )
 if not defined JOGO goto semjogo
