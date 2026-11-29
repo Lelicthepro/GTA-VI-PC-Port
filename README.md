@@ -58,20 +58,29 @@ e um processador mais novo, o teto sobe.
 
 ## Como instalar e jogar
 
-1. Instale o [Rust](https://rustup.rs) e as
-   [Ferramentas de Build do Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) com
-   "Desenvolvimento para desktop com C++".
-2. Baixe este repositório (botão **Code → Download ZIP**, ou `git clone`) e extraia numa pasta **sem acentos**.
-3. Abra um terminal nessa pasta e compile (alguns minutos na primeira vez):
+1. Instale o [Rust](https://rustup.rs) (o instalador padrão, `rustup-init.exe`, opção 1) e as
+   [Ferramentas de Build do Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/) marcando
+   **"Desenvolvimento para desktop com C++"**. Reinicie o PC depois.
+2. Baixe este repositório (botão verde **Code → Download ZIP**). **Antes de extrair**: clique com o botão direito no ZIP →
+   **Propriedades → marque "Desbloquear" → OK** (senão o Windows reclama dos scripts). Extraia numa pasta **sem acentos e sem
+   espaços**, por exemplo `C:\Jogos\VIctory-Poors`.
+3. Abra essa pasta no Explorador, clique na barra de endereço, digite `cmd` e aperte Enter. Na janela preta, compile
+   (5–15 minutos na primeira vez; a versão certa do Rust é baixada sozinha):
    ```
    cargo build --release -p victory
    ```
 4. Dê dois cliques em **`Jogar-VIctory-Poors.cmd`** e, quando ele pedir, **arraste o `Game.exe`** (ou
-   `game_scarlett_master.exe`) do **seu** dump para a janela e aperte Enter. O caminho fica salvo.
-   - Na primeira vez ele baixa o **FSR de PC da AMD** (~90 MB, direto do GitHub da AMD, conferido por SHA-256).
-   - As primeiras partidas compilam os shaders e travam mais; melhora nas seguintes.
-5. **Feche navegador, Discord, Steam e o que puder** antes de jogar: cada GB de RAM e de placa conta.
-6. **Não pule cutscene** no prólogo (carregar tudo de uma vez estoura a RAM).
+   `game_scarlett_master.exe`) do **seu** dump para a janela e aperte Enter. O caminho fica salvo para as próximas vezes.
+   - Na primeira vez ele baixa sozinho, direto de quem fez, conferindo o SHA-256: o **Direct3D 12 novo da Microsoft** (Agility
+     SDK, ~22 MB; **sem ele o Windows 10 fecha o jogo em segundos**) e o **FSR de PC da AMD** (~90 MB).
+   - A primeira abertura de um `victory.exe` novo pode reiniciar sozinha uma vez (prepara o cache de pipelines).
+   - As primeiras partidas compilam shaders e travam mais; melhora nas seguintes (o cache fica em `%LOCALAPPDATA%\VIctory`).
+5. Jogue com **controle de Xbox** (ou outro que o Windows reconheça como XInput). Nas telas iniciais aperte **A**.
+6. **Feche navegador, Discord, Steam e o que puder** antes de jogar: cada GB de RAM e de placa conta.
+7. **Não pule cutscene** no prólogo (carregar tudo de uma vez estoura a RAM).
+
+O save fica em `%LOCALAPPDATA%\VIctory\data\7952987A\saves`: **faça cópia dele de vez em quando**, versão experimental é
+versão experimental.
 
 Teclas: **F6** liga/desliga o modo *sem sombra*, **F1** abre o menu da camada, **F3** o painel. Os logs ficam em
 `%LOCALAPPDATA%\victory\logs` (mande o mais novo se for reportar um problema).

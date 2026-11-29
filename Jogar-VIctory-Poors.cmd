@@ -20,6 +20,11 @@ if not exist "%AQUI%target\release\victory.exe" (
   pause
   exit /b 2
 )
+if not exist "%AQUI%target\release\D3D12\D3D12Core.dll" (
+  echo Baixando o Direct3D 12 novo da Microsoft ^(Agility SDK, uma vez so, ~22 MB, do NuGet da Microsoft^)...
+  echo ^(sem ele o Windows 10 nao roda os shaders traduzidos e o jogo fecha em segundos^)
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%AQUI%scripts\get-d3d12.ps1"
+)
 if not exist "%AQUI%amd-sdk\FidelityFX\bin\amd_fidelityfx_upscaler_dx12.dll" (
   echo Baixando o FSR de PC da AMD ^(uma vez so, ~90 MB, direto do GitHub da AMD^)...
   powershell -NoProfile -ExecutionPolicy Bypass -File "%AQUI%scripts\get-amd-fsr.ps1"
