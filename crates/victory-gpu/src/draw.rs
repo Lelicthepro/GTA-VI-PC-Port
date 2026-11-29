@@ -425,6 +425,137 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// Whether indirect executions whose arguments or count lie in title memory
+/// the card reads in place (renderer port 1, `VICTORY_PORT_CONSTANTS=1`) are
+/// clamped alone, right before they run (`VICTORY_PORT_CONSTANTS_ORDER`; `=0`:
+/// in batches and windows as any other).
+///
+/// A batch or a window clamps records ahead: in the pass recorded where it
+/// was opened, before the commands between it and the execution that reads
+/// the record. For a host copy that is fine, its bytes are the title's of
+/// the submission. Where the card reads the title's memory in place, the
+/// records the title's culling passes write between the two are read before
+/// they are written: the execution draws the records of an earlier frame,
+/// or none. With port 1 on, palms and trees in the boat mission's cutscene
+/// were missing for runs of frames while the camera moved (runs pop-5,
+/// pop-11 to pop-13), and with ports 1 and 5 off they were not (pop-10;
+/// POPIN.md).
+fn in_place_order() -> bool {
+    crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
+}
+
+/// With [`in_place_order`]: such executions never in a batch (unset or
+/// `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`: the palms stayed in every frame,
+/// run pop-14). `=0`: in a batch opened after the last shader that may
+/// write buffers; not enough, the palms still came and went (run pop-15).
+fn in_place_alone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
+}
+
+/// Since the last line: indirect executions with arguments in place, those
+/// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
+static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// An indirect execution of `kind` with its arguments at `arguments` in place.
+fn in_place_indirect(arguments: u64, kind: u32) {
+    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
+    let slot = match kind {
+        2 => 1,
+        10 => 2,
+        _ => 0,
+    };
+    let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.entry(arguments >> 20).or_default()[slot] += 1;
+}
+
+/// With the frame line: indirect executions with arguments in place per
+/// frame over `frames`, and the ranges most of them came from.
+/// Diagnostics: draws by their targets, for the share of the frame's draws
+/// that go to depth-only targets (shadow maps and the like): (no colour
+/// target, depth target) -> draws, kept by each thread and handed over every
+/// 2,048.
+#[cfg(feature = "diagnostics")]
+static TARGET_CENSUS: std::sync::Mutex<Option<std::collections::HashMap<(bool, usize), u64>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn target_census(depth_only: bool, depth: usize) {
+    thread_local! {
+        static MINE: std::cell::RefCell<(std::collections::HashMap<(bool, usize), u64>, u32)> = std::cell::RefCell::default();
+    }
+    MINE.with_borrow_mut(|(map, n)| {
+        *map.entry((depth_only, if depth_only { depth } else { 0 })).or_insert(0) += 1;
+        *n += 1;
+        if *n >= 2048 {
+            *n = 0;
+            let mut all = TARGET_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+            let all = all.get_or_insert_with(Default::default);
+            for (k, v) in map.drain() {
+                *all.entry(k).or_insert(0) += v;
+            }
+        }
+    });
+}
+
+/// Diagnostics: [`target_census`] per frame over `frames`, the depth-only
+/// targets with the most draws first, each with its size and format.
+#[cfg(feature = "diagnostics")]
+fn target_census_line(frames: f64) {
+    let Some(map) = TARGET_CENSUS.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let coloured: u64 = map.iter().filter(|(k, _)| !k.0).map(|(_, v)| v).sum();
+    let mut depth: Vec<(usize, u64)> = map.iter().filter(|(k, _)| k.0).map(|(k, v)| (k.1, *v)).collect();
+    let all_depth: u64 = depth.iter().map(|d| d.1).sum();
+    depth.sort_by_key(|d| std::cmp::Reverse(d.1));
+    let named: Vec<String> = depth
+        .iter()
+        .take(8)
+        .map(|&(at, n)| {
+            let shape = (at != 0)
+                .then(|| crate::resource::host_resource(at as crate::object::This))
+                .flatten()
+                // SAFETY: a live resource of ours.
+                .map(|r| unsafe { r.GetDesc() })
+                .map_or_else(|| "?".to_owned(), |d| format!("{}x{}x{} f{}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0));
+            format!("{at:#x} ({shape}): {:.0}", n as f64 / frames)
+        })
+        .collect();
+    tracing::info!(
+        "draws by target per frame: {:.0} with colour targets, {:.0} depth-only ({:.0} %); the depth-only targets with most: {}",
+        coloured as f64 / frames,
+        all_depth as f64 / frames,
+        100.0 * all_depth as f64 / (coloured + all_depth).max(1) as f64,
+        named.join(", ")
+    );
+}
+
+pub(crate) fn in_place_indirect_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    target_census_line(frames);
+    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    if all == 0 {
+        return;
+    }
+    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
+    let top: Vec<String> = by
+        .iter()
+        .take(6)
+        .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
+        .collect();
+    tracing::info!(
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+        all as f64 / frames,
+        alone as f64 / frames,
+        by.len(),
+        top.join("; ")
+    );
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -499,6 +630,10 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// Draws with these targets are ones "sem sombra" leaves out while on
+    /// (`crate::shadow_skip`), and the (depth, large) pair it asked last.
+    shadow_candidate: bool,
+    shadow_last: (usize, bool),
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// The title's primitive topology (the host's may differ).
@@ -689,6 +824,26 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+
+/// Buffer slots the pass over the heap made again because they showed a
+/// copy it did not bring up to date ([`remake_stale`]), since the start.
+static HEAP_REMADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pass over the heap makes a buffer slot again when the slot
+/// shows another host copy than the one its view finds now
+/// (`VICTORY_HEAP_REMAKE_STALE=1`; off by default).
+///
+/// With window tails a lower ask in a cell makes a longer tail, and the
+/// views made on the shorter ones go on showing them: the pass brings the
+/// longer one up to date (what the view finds), the slot shows a copy nothing
+/// refreshes any more, and the shorter tail stays alive as long as the slot.
+/// In the open world on an RX 6600 (run 055458) 5,530 MB of windows lay over
+/// 3,337 MB of title memory, 4,011 MB of them tails, all shown by slots; the
+/// diagnostics counter of such slots stood at 600-800 per run.
+fn remake_stale() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_REMAKE_STALE").is_some_and(|v| v == "1"))
+}
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -1214,9 +1369,21 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
+            #[cfg(feature = "diagnostics")]
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            // The slot shows another copy than the one this pass brings up
+            // to date: the slot is made again on this one, and the other
+            // (a shorter tail, mostly) loses what kept it alive.
+            if remake_stale()
+                && let Some(handle) = heap.handle(index)
+                && host.remake(index, handle).is_some()
+            {
+                let n = HEAP_REMADE.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_multiple_of(1024) {
+                    tracing::info!("pass over the heap: {n} buffer slots that showed a copy not brought up to date made again");
+                }
+            }
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
@@ -1497,6 +1664,8 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        self.shadow_candidate =
+            crate::shadow_skip::candidate(!self.targets.is_empty(), self.depth, &mut self.shadow_last);
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -1866,6 +2035,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        #[cfg(feature = "diagnostics")]
+        if !compute {
+            target_census(self.targets.is_empty(), self.depth);
+        }
+        // "Sem sombra": a shadow map's draw, left out while on.
+        if !compute && self.shadow_candidate && crate::shadow_skip::draw() {
+            return false;
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -4373,7 +4550,7 @@ impl State {
                 }
                 Err(_) => false,
             };
-        if !ran {
+        if !ran && !self.left_out() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -4860,7 +5037,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if !ran {
+        if !ran && !self.left_out() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -5043,7 +5220,7 @@ impl State {
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        if !ran {
+        if !ran && !self.left_out() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -5063,6 +5240,12 @@ impl State {
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
+    /// A draw with these targets is one "sem sombra" leaves out now
+    /// (`crate::shadow_skip`): not a drop.
+    fn left_out(&self) -> bool {
+        self.shadow_candidate && crate::shadow_skip::skipping()
+    }
+
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
@@ -5144,6 +5327,12 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
+        // "Sem sombra" (`crate::shadow_skip`): an indirect draw into a shadow
+        // map left out before anything (as a skipped pipeline's above); told
+        // as run, not as a drop.
+        if kind != 2 && self.left_out() && crate::shadow_skip::draw() {
+            return true;
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -5213,8 +5402,27 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Renderer port 1: arguments (or their count) in the title's memory
+        // read in place ([`in_place_order`]): clamped alone, right before
+        // their execution, after a wait for every earlier shader write.
+        let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
+        if in_place {
+            in_place_indirect(arguments, kind);
+        }
+        let ordered = in_place && in_place_order();
+        // Alone (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all.
+        // Else a batch that a shader writing buffers was recorded after is
+        // not used: a new one is opened here, after it (what
+        // `VICTORY_INDIRECT_BATCH=1` does for every batch).
+        let alone = ordered && in_place_alone();
+        if ordered {
+            if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
+                self.batch = None;
+            }
+            self.window = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5230,6 +5438,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !ordered
             && kind != DISPATCH
             && max == 1
             && count.is_none()

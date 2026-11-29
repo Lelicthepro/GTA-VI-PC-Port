@@ -670,6 +670,15 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         if rsp < low || rsp + 8 > high {
             break;
         }
+        // A step that went wrong (a leaf taken for code with no table, such as
+        // the stubs the loader writes, leaves a return address that is not
+        // one) gives a "return address" that is no code: stop, or the next
+        // step's unwind reads through registers that point anywhere. The
+        // VICTORY_PROFILE sampler died so (run 022454: RtlVirtualUnwind read
+        // 0x700000f107 through a frame register).
+        if !mapped(context.Rip as usize, 1, true) {
+            break;
+        }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
@@ -678,6 +687,22 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // The unwind data must be there to read, and a frame register it
+            // names must point into this stack (the unwinder reads the saved
+            // registers through it).
+            // SAFETY: `entry` is a table entry the lookup returned.
+            let info = image as usize + unsafe { (*entry).Anonymous.UnwindData } as usize;
+            if !mapped(info, 4, false) {
+                break;
+            }
+            // SAFETY: four readable bytes (checked above): UNWIND_INFO's header.
+            let register = unsafe { ((info + 3) as *const u8).read() } & 0x0f;
+            if register != 0 {
+                let at = register_value(context, register) as usize;
+                if at < low || at >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
@@ -697,6 +722,54 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             break;
         }
         frames.push(context.Rip);
+    }
+}
+
+/// Whether `at..at + len` is committed memory that reads without a fault (no
+/// guard page), and, with `code`, memory that runs. Asked of the system
+/// alone: another thread may be suspended holding any lock of this process.
+fn mapped(at: usize, len: usize, code: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+        PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if at == 0 {
+        return false;
+    }
+    // SAFETY: zeroed is a valid MEMORY_BASIC_INFORMATION; the query only writes it.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+        return false;
+    }
+    let end = m.BaseAddress as usize + m.RegionSize;
+    let runs = m.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) != 0;
+    m.State == MEM_COMMIT
+        && m.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && at.saturating_add(len) <= end
+        && (!code || runs)
+}
+
+/// The register an unwind code numbers (0 RAX ... 15 R15) in `context`.
+fn register_value(context: &CONTEXT, register: u8) -> u64 {
+    let c = context;
+    match register {
+        0 => c.Rax,
+        1 => c.Rcx,
+        2 => c.Rdx,
+        3 => c.Rbx,
+        4 => c.Rsp,
+        5 => c.Rbp,
+        6 => c.Rsi,
+        7 => c.Rdi,
+        8 => c.R8,
+        9 => c.R9,
+        10 => c.R10,
+        11 => c.R11,
+        12 => c.R12,
+        13 => c.R13,
+        14 => c.R14,
+        _ => c.R15,
     }
 }
 

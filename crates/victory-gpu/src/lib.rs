@@ -54,6 +54,8 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+pub mod port_descriptors;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -85,6 +87,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+mod shadow_skip;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

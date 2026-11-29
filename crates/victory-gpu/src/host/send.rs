@@ -213,24 +213,45 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    // Those read from title memory (`crate::shadow::direct`).
+    let mut title_moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let (from, title) = shadow.card_source();
+        let from = from as usize;
+        let into = if title { &mut title_moves } else { &mut moves };
+        into.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, title));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, title) = work[i];
         let mut to = to as *mut [u32; 2];
+        // A run of title memory as read (pages that are not there: zeros).
+        let mut run = [0u8; SHORT];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            if title {
+                let run = &mut run[..b - a];
+                if !crate::host::read_into((from + a) as *const u8, run) {
+                    crate::host::read_there((from + a) as *const u8, run);
+                }
+                for (k, word) in run.chunks_exact(4).enumerate() {
+                    // SAFETY: inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        to.write([(a + k * 4) as u32, u32::from_le_bytes([word[0], word[1], word[2], word[3]])]);
+                        to = to.add(1);
+                    }
+                }
+                continue;
+            }
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -245,12 +266,49 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(moves.iter().chain(&title_moves).map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add((moves.len() + title_moves.len()) as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    copy_from_title(title_moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
+}
+
+/// Bytes read from title memory into a submission's memory since the start
+/// (`crate::shadow::direct`), and the runs.
+pub(crate) static FROM_TITLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Copies (from title memory, to the submission's memory, bytes), pages that
+/// are not there as zeros; long ones in pieces on several threads, as
+/// `crate::shadow::copy_all` does.
+fn copy_from_title(moves: Vec<(usize, usize, usize)>) {
+    if moves.is_empty() {
+        return;
+    }
+    FROM_TITLE[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    FROM_TITLE[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    const PIECE: usize = 1 << 20;
+    let bytes: usize = moves.iter().map(|m| m.2).sum();
+    if bytes <= 4 << 20 {
+        for (src, dst, n) in moves {
+            crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
+        }
+        return;
+    }
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::with_capacity(bytes / PIECE + moves.len());
+    for (src, dst, n) in moves {
+        let mut at = 0;
+        while at < n {
+            let k = PIECE.min(n - at);
+            pieces.push((src + at, dst + at, k));
+            at += k;
+        }
+    }
+    crate::land::each_under(pieces.len(), &|i: usize| {
+        let (src, dst, n) = pieces[i];
+        crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false);
+    });
 }
 
 impl Own {

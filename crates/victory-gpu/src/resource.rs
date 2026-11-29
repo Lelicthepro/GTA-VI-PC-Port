@@ -1382,6 +1382,99 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+/// Top levels left out of host copies of placed textures the title fills
+/// (`VICTORY_TEXTURE_MIP_DROP=0..3`; unset: 0, none): a copy starts that many
+/// levels down, views of the larger levels show its first one
+/// (`descriptor::host::from_base`), uploads read from it. Each level left out
+/// is about three quarters of the texture's bytes. After MiniVI
+/// (Androtim/MiniVI f3c0c33, GPL-3.0), also fxceless/victory-fork #610's
+/// `VICTORY_TEXTURE_DROP_MIPS` (8 GB cards: about 1 GB of the card freed at 1,
+/// 0.9 GB more at 2).
+#[cfg(windows)]
+pub(crate) fn texture_mip_drop() -> u32 {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
+        let drop = std::env::var("VICTORY_TEXTURE_MIP_DROP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(3);
+        if drop > 0 {
+            tracing::info!(
+                mip_drop = drop,
+                min_size = mip_drop_min_size(),
+                levels_on_demand = crate::tiles::wanted(),
+                held_levels = held_only(),
+                "texture mip drop: host copies of placed textures start that many levels down"
+            );
+        }
+        drop
+    })
+}
+
+/// The width and height a texture needs, both, for [`texture_mip_drop`]
+/// (`VICTORY_TEXTURE_MIP_DROP_MIN_SIZE`; 1024 unless set).
+#[cfg(windows)]
+fn mip_drop_min_size() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MIP_DROP_MIN_SIZE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024)
+    })
+}
+
+/// The first level of a host copy of `desc` under [`texture_mip_drop`]: 0
+/// under the least size, two levels kept at least, and one [`base_level`]
+/// allows.
+#[cfg(windows)]
+fn mip_drop_base(desc: &ResourceDesc) -> u32 {
+    let fixed = mip_drop_base_with(desc, texture_mip_drop(), mip_drop_min_size());
+    match texture_max_size() {
+        Some(max) => fixed.max(mip_cap_base_with(desc, max)),
+        None => fixed,
+    }
+}
+
+/// The most texels a host copy of a placed title texture has on its longer
+/// side (`VICTORY_TEXTURE_MAX_SIZE=<texels>`, 64 at least; unset: no cap): a
+/// texture larger than that starts as many levels down as it takes, with
+/// [`texture_mip_drop`]'s fixed drop where that is more. For an 8 GB card that
+/// is over its budget (run 000757 on an RX 6600: 7,322 MB in use of 7,147 with
+/// three levels down from 1024 on, textures waiting, windows of title memory
+/// pushed out of the card into the PC's RAM): textures cost a quarter for
+/// each level, and a window on the card costs no RAM (`shadow::direct`).
+/// Blurrier up close.
+#[cfg(windows)]
+fn texture_max_size() -> Option<u64> {
+    static MAX: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TEXTURE_MAX_SIZE").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|m| m.max(64));
+        if let Some(max) = max {
+            tracing::info!(max_size = max, "texture cap: host copies of placed textures start at the first level no larger than this (VICTORY_TEXTURE_MAX_SIZE)");
+        }
+        max
+    })
+}
+
+/// [`texture_max_size`]'s levels down for `desc`: the first level whose
+/// longer side is `max` or less, keeping two levels at least, as
+/// [`mip_drop_base_with`] does.
+#[cfg(windows)]
+fn mip_cap_base_with(desc: &ResourceDesc, max: u64) -> u32 {
+    let longer = desc.width.max(u64::from(desc.height));
+    let mut drop = 0u32;
+    while longer >> drop > max && drop < 16 {
+        drop += 1;
+    }
+    if drop == 0 {
+        return 0;
+    }
+    base_level(desc, drop.min(u32::from(desc.mip_levels).saturating_sub(2)))
+}
+
+#[cfg(windows)]
+fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
+    if drop == 0 || desc.width < min_size || u64::from(desc.height) < min_size {
+        return 0;
+    }
+    base_level(desc, drop.min(u32::from(desc.mip_levels).saturating_sub(2)))
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
@@ -1439,7 +1532,8 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    // (Never below the levels [`texture_mip_drop`] leaves out.)
+    if host.base == 0 || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc)) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1729,7 +1823,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // `VICTORY_TEXTURE_MIP_DROP` ([`mip_drop_base`]): the host copy starts
+        // that many levels down, not cut into tiles level by level.
+        let dropped =
+            if shape_fits && r.host.placed.load(Relaxed) && !is_aliased(this) { mip_drop_base(&r.desc) } else { 0 };
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && dropped == 0 {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1754,13 +1852,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        // (Not below [`texture_mip_drop`]'s.)
+        let mut base = dropped;
+        if shape_fits && r.host.placed.load(Relaxed) && (held_only() || dropped > 0) && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base.max(base_level(&r.desc, first));
             }
         }
         let texture = match texture {
@@ -1888,9 +1987,33 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
                 < room_line(budget)
+                && used < hard_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The card's use as the system counts it, free parts of texture blocks and
+/// all, past which [`room`] makes no more textures whatever else it weighs:
+/// `VICTORY_TEXTURE_HARD_PERCENT` of the budget (50 to 100; unset: no such
+/// line, as before).
+///
+/// [`room`] takes the free parts of the texture blocks off the card's use,
+/// since new textures may be cut from them. On an RX 6600 (budget 7,379 MB,
+/// 16 GB of RAM, run 20261128-032336) 1.1-1.2 GB of the blocks was free in
+/// pieces that new textures did not fit, so the queue went on while the card
+/// stood at 7,724 MB, over its budget; the system moved the rest into the
+/// PC's memory shared with the card, whose own budget is half the RAM
+/// (7,230 MB), and the device was removed when that was passed too
+/// (7.34 GB here, 7.67 GB in diag run 031006).
+#[cfg(windows)]
+fn hard_line(budget: u64) -> u64 {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        let set = std::env::var("VICTORY_TEXTURE_HARD_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        set.map(|p| p.clamp(50, 100))
+    });
+    percent.map_or(u64::MAX, |p| budget / 100 * p)
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -1967,11 +2090,12 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
 }
 
 /// What [`targets_room_kept`] keeps of `most`: what the targets do not
-/// hold yet, or nothing once they hold half of it or more and have not
-/// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
+/// hold yet, or nothing once they hold enough of it (`(most / 4).min(1 GiB)`)
+/// and have not grown for `settle` ms (`still_ms`; `settle` 0: always kept).
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
-    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+    let world_floor = (most / 4).min(1024 << 20);
+    if settle > 0 && targets >= world_floor && still_ms >= settle {
         0
     } else {
         most.saturating_sub(targets)
@@ -1984,7 +2108,7 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// the system's numbers, or under `VICTORY_TEXTURE_BUDGET_MB` (which
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
-pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
+pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 7]> {
     if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
         return None;
     }
@@ -1997,6 +2121,8 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             crate::shadow::card_room_kept(),
             targets_room_kept(),
             room_line(budget),
+            // ([`hard_line`]: `u64::MAX` when unset.)
+            hard_line(budget),
         ]
         .map(|bytes| bytes >> 20),
     )
@@ -2572,6 +2698,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
         return;
     };
+    // Recovering the card (`crate::host::recovering`): down to 90 %, up to
+    // a gigabyte a pass.
+    let (high, low, cap) = if crate::host::recovering() { (90, 85, cap.max(1 << 30)) } else { (high, low, cap) };
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -2588,6 +2717,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
+    let high = high.min(line_pct);
+    let low = low.min(high.saturating_sub(5).max(40));
+    let used = used.saturating_sub(crate::pool::texture_room());
     let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -2803,6 +2936,29 @@ pub(crate) fn census() -> [u64; 10] {
 #[cfg(windows)]
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// With the frame-rate line, in every build (phase 3, E7): the host textures
+/// split into those the title fills (sampled; the sweeps can let them go)
+/// and the rest (render targets, depth, what the card writes, the colour
+/// twins), for what holds the card past its budget. Run 070526: the card at
+/// 7.7-7.9 GB of 7.1, the filled ones only 1.2-1.8 GB, the copies of title
+/// buffers and windows 1.3 GB.
+#[cfg(windows)]
+pub(crate) fn host_texture_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [all_n, all_b] = [0, 1].map(|i| HOST_TEXTURES[i].load(Relaxed));
+    let [fill_n, fill_b] = [0, 1].map(|i| KINDS[i].load(Relaxed));
+    let mb = |b: u64| b >> 20;
+    let [blocks_mb, _] = crate::pool::blocks_mb();
+    tracing::info!(
+        "host textures (every build): {all_n} alive {} MB; the title fills {fill_n} of them, {} MB (the sweeps may let them go);          the rest {} of them, {} MB (render targets, depth, what the card writes, colour twins: {} twins); texture blocks {blocks_mb} MB",
+        mb(all_b),
+        mb(fill_b),
+        all_n.saturating_sub(fill_n),
+        mb(all_b.saturating_sub(fill_b)),
+        TWINS[0].load(Relaxed)
+    );
+}
 
 /// The bytes the host allocates for `texture`.
 #[cfg(windows)]
@@ -3091,6 +3247,12 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // Render targets, depth and what shaders write: the last the system
+        // moves out of the card when it is over its budget
+        // (`crate::host::prioritize`).
+        if !reserved && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+            crate::host::prioritize(&host.device, t, D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+        }
     }
     texture
 }
@@ -5198,6 +5360,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
+    /// `VICTORY_TEXTURE_MIP_DROP`: a copy starts that many levels down, only
+    /// from the least size on, keeping two levels at least (after MiniVI).
+    #[cfg(windows)]
+    #[test]
+    fn mip_drop_starts_a_copy_further_down() {
+        let words = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        // SAFETY: 56 bytes in `ResourceDesc`'s repr(C) layout.
+        let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        assert_eq!(mip_drop_base_with(&desc, 2, 256), 2);
+        assert_eq!(mip_drop_base_with(&desc, 0, 256), 0);
+        assert_eq!(mip_drop_base_with(&desc, 2, 1024), 0, "under the least size");
+        let mut two = desc;
+        two.mip_levels = 2;
+        assert_eq!(mip_drop_base_with(&two, 2, 256), 0, "two levels are kept at least");
+    }
+
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under
     /// 90 % of it.
     #[test]
@@ -5219,7 +5397,9 @@ float4 lit() : SV_Target { return 1.0; }
         const MIB: u64 = 1 << 20;
         let most = 3072 * MIB;
         // Before the world: kept, however long.
-        assert_eq!(targets_kept(most, 652 * MIB, 60_000, 20_000), 2420 * MIB);
+        assert_eq!(targets_kept(most, 652 * MIB, 300_000, 20_000), 2420 * MIB);
+        // On 8 GB GPUs / Series S / DLSS, world targets settle around 1,185-1,450 MB.
+        assert_eq!(targets_kept(most, 1185 * MIB, 25_000, 20_000), 0);
         // The world's first frames: still growing.
         assert_eq!(targets_kept(most, 2083 * MIB, 5_000, 20_000), 989 * MIB);
         // Settled: nothing kept.

@@ -309,6 +309,105 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// [`IDLE_MOST`]'s count, or `VICTORY_LIST_IDLE_MOST=N` (also read as
+/// `VICTORY_LIST_POOL_MOST`), from 16 to 4096. After MiniVI
+/// (Androtim/MiniVI f3c0c33, GPL-3.0).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let set = std::env::var("VICTORY_LIST_IDLE_MOST")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_LIST_POOL_MOST").ok())
+            .and_then(|v| v.trim().parse().ok());
+        set.map_or(IDLE_MOST.0, |n: usize| n.clamp(16, 4096))
+    })
+}
+
+/// Idle host lists left under host memory pressure, the newest kept: each
+/// holds its command allocators, whose memory the driver keeps in the PC's
+/// RAM over a reset (`VICTORY_LIST_PRESSURE_TRIM=1` turns it on, off by
+/// default; `VICTORY_LIST_PRESSURE_KEEP=N`, 64 unless set). After MiniVI
+/// (Androtim/MiniVI f3c0c33, GPL-3.0).
+///
+/// Off by default: on a PC of 16 GB the pressure line (3 GB free) is crossed
+/// for the whole game, so the trim ran every second and the frames after it
+/// made the lists again: 15.2 host lists made a frame, 4.7 ms, against 0.2 and
+/// 0.11 ms without it (diag runs 031006 and 023042, RX 6600), a stutter each
+/// second; and no saving of memory was ever measured.
+#[cfg(windows)]
+fn pressure_keep() -> Option<usize> {
+    static KEEP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        if std::env::var_os("VICTORY_LIST_PRESSURE_TRIM").is_none_or(|v| v != "1") {
+            return None;
+        }
+        let keep = std::env::var("VICTORY_LIST_PRESSURE_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+        tracing::info!(keep, "idle host lists are trimmed under host memory pressure");
+        Some(keep)
+    })
+}
+
+/// Under host memory pressure: the idle host lists past [`pressure_keep`]
+/// are destroyed, the oldest first (the pool is last in, first out).
+#[cfg(windows)]
+pub(crate) fn trim_on_pressure() {
+    let Some(keep) = pressure_keep() else {
+        return;
+    };
+    trim_idle_to(keep);
+}
+
+/// The shared memory's use, in percent of its budget, past which the idle
+/// host lists past [`pressure_keep`]'s count (64 unless set) are destroyed
+/// at the once-a-second sweep (`VICTORY_LIST_SHARED_TRIM_PERCENT=N`, 50 to
+/// 99; unset: never). Their command allocators keep what they recorded in
+/// memory the card reads from the PC's, which counts in the shared memory
+/// (budget half the RAM). Unlike the trim under RAM pressure (on a PC of
+/// 16 GB, every second of the game: a stutter each second), this runs only
+/// near that budget, where the device is otherwise removed.
+#[cfg(windows)]
+pub(crate) fn trim_on_shared(budget: u64, used: u64) {
+    static PERCENT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(percent) = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_LIST_SHARED_TRIM_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|p| p.clamp(50, 99))
+    }) else {
+        return;
+    };
+    if used <= budget / 100 * percent {
+        return;
+    }
+    let keep = std::env::var("VICTORY_LIST_PRESSURE_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+    let before = TRIMMED_LISTS.load(std::sync::atomic::Ordering::Relaxed);
+    trim_idle_to(keep);
+    let gone = TRIMMED_LISTS.load(std::sync::atomic::Ordering::Relaxed) - before;
+    if gone > 0 {
+        tracing::info!(gone, used_mb = used >> 20, budget_mb = budget >> 20, "shared memory near its budget: idle host lists destroyed");
+    }
+}
+
+/// Without host lists there is nothing to trim.
+#[cfg(not(windows))]
+pub(crate) fn trim_on_shared(_: u64, _: u64) {}
+
+/// Destroys the idle host lists past `keep`, the oldest first.
+#[cfg(windows)]
+fn trim_idle_to(keep: usize) {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let excess = idle.0.len().saturating_sub(keep);
+        let gone: Vec<Idle> = idle.0.drain(..excess).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    TRIMMED_LISTS.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    drop(gone);
+}
+
+/// Without host lists there is nothing to trim.
+#[cfg(not(windows))]
+pub(crate) fn trim_on_pressure() {}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -382,7 +481,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -392,7 +491,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;

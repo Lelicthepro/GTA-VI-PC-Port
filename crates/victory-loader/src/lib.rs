@@ -24,9 +24,16 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+/// Renderer port #2's patch sites (Belobug/VIctory-Belobug-AMD 9997d255).
+#[cfg(windows)]
+pub mod descriptor_sites;
 pub mod frame_rate;
+/// What became of a patch site (ported with `resolution` from DoubleGhosty/cool_fox a4d9895).
+pub mod patched;
 pub mod prepare;
 pub(crate) mod publish;
+/// The title's output size and render scale (`VICTORY_OUTPUT`, ...; cool_fox a4d9895, 28238ac).
+pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

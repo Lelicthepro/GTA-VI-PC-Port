@@ -164,7 +164,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
         ffxQuery as *const () as usize,
         ffxDispatch as *const () as usize,
     ][i];
-    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation)");
+    tracing::info!(name, original = format_args!("{original:#x}"), "FidelityFX: the title's import goes through ours (DLSS / frame generation / the PC's FSR)");
     Some(ours)
 }
 
@@ -208,7 +208,9 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     // With DLSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    // (The PC's FSR too, `streamline::upscaling_sized`: the title's output may then be
+    // 1280x720, `VICTORY_OUTPUT`, which the shipping FSR4 refuses.)
+    let shipping = streamline::upscaling_sized().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -234,7 +236,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     if code != OK || context.is_null() {
         // Frame generation without DLSS leaves the upscaling to the title's
         // own FidelityFX, which is made for the Series S sizes only.
-        if code != OK && !streamline::upscaling() {
+        if code != OK && !streamline::upscaling_sized() {
             tracing::error!(
                 code,
                 max_render = ?asked.max_render,
@@ -314,7 +316,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
-        Taken::Dlss => OK,
+        Taken::Dlss | Taken::Fsr => OK,
         Taken::Noted => own(),
         Taken::No(why) if created.clamped => {
             // The title's FidelityFX on a context made for 1080p at the
@@ -387,6 +389,11 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
         },
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_time_delta,
+        sharpening: (d.enable_sharpening != 0).then_some(d.sharpness),
+        meters: d.view_space_to_meters_factor,
+        dispatch_flags: d.flags,
+        max_render: created.max_render,
+        max_output: created.max_output,
     }
 }
 

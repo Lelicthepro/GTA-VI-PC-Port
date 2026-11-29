@@ -95,9 +95,52 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// Whether one of a pipeline's programs animates or draws hair strands, by
+/// the name of its entry (the name right before `_Wrapped` in the container).
+/// The list is cool_fox's (DoubleGhosty/cool_fox f4164f8, 865c884), where
+/// these are left out by default: some of them do not translate there and
+/// the others then draw lines over the screen. Here they run unless
+/// `VICTORY_HAIR_STRANDS=0` (phase 2 of the 8 GB port: an A/B of the card's
+/// time and of what the picture loses).
+fn hair_strands(shaders: &[Arc<Shader>]) -> bool {
+    const NAMES: [&[u8]; 18] = [
+        b"InterpolateStrand",
+        b"HairStrand",
+        b"CS_VisHair",
+        b"PS_Smh",
+        b"CS_InitSimBuffer",
+        b"CS_PreSkinSim",
+        b"CS_SolvePer",
+        b"CS_WavePerSpline",
+        b"CS_EstimateStartPosition",
+        b"CS_CachePrev",
+        b"CS_RestoreSimVelocity",
+        b"CS_UpdatePosePosition",
+        b"CS_GenerateAccessories",
+        b"CSGenerateHair",
+        b"CS_CalculateFireVolumes",
+        b"CS_ProjDecalCut",
+        b"CS_CullMaskPass",
+        b"CS_LodBlend",
+    ];
+    const END: &[u8] = b"_Wrapped";
+    shaders.iter().any(|s| {
+        let c = &s.container;
+        c.windows(END.len()).enumerate().filter(|(_, w)| *w == END).any(|(at, _)| {
+            let before = &c[at.saturating_sub(100)..at];
+            let name = before.rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_').next().unwrap_or_default();
+            NAMES.iter().any(|n| name.windows(n.len()).any(|w| w == *n))
+        })
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    static HAIR_OUT: OnceLock<bool> = OnceLock::new();
+    if *HAIR_OUT.get_or_init(|| std::env::var_os("VICTORY_HAIR_STRANDS").is_some_and(|v| v == "0")) && hair_strands(shaders) {
+        return Some("hair strands, left out (VICTORY_HAIR_STRANDS=0)");
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");

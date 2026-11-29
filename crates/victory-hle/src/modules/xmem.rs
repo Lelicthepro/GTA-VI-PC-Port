@@ -545,6 +545,15 @@ impl Physical {
 struct Pages {
     next_page: usize,
     pages: HashMap<usize, Slice>,
+    /// The other way: which number has which slice, by (section, index)
+    /// ([`section_key`]): for [`arrange`] and [`arrange_in_order`], which
+    /// give numbers other slices.
+    owners: HashMap<(usize, usize), usize>,
+}
+
+/// A slice's key in [`Pages::owners`].
+fn section_key(slice: &Slice) -> (usize, usize) {
+    (Arc::as_ptr(&slice.section) as usize, slice.index)
 }
 
 /// The first page number given out; 0 stays unused.
@@ -708,6 +717,7 @@ static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
         // Page numbers are opaque to titles.
         next_page: FIRST_PAGE,
         pages: HashMap::new(),
+        owners: HashMap::new(),
     })
 });
 
@@ -786,6 +796,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             section: section.clone(),
             index,
         };
+        table.owners.insert(section_key(&slice), first + index * FRAMES);
         table.pages.insert(first + index * FRAMES, slice);
     }
     // Title memory is touched without our locks: a fault there may wait for
@@ -813,6 +824,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    for slice in &gone {
+        table.owners.remove(&section_key(slice));
+    }
     drop(table);
     drop(gone);
     1
@@ -1248,13 +1262,6 @@ fn arrange(base: usize, pages: &[usize]) {
         return;
     }
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
-    // Which number has which slice of the section.
-    let mut owner: HashMap<usize, usize> = table
-        .pages
-        .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
-        .map(|(&number, s)| (s.index, number))
-        .collect();
     let mut moved = 0u64;
     for (i, number) in pages.iter().enumerate() {
         let want = (base - first) / PAGE + i;
@@ -1268,16 +1275,7 @@ fn arrange(base: usize, pages: &[usize]) {
             ARRANGED[1].fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        if let Some(other) = owner.get(&want).copied()
-            && let Some(slice) = table.pages.get_mut(&other)
-        {
-            slice.index = have;
-            owner.insert(have, other);
-        }
-        if let Some(slice) = table.pages.get_mut(number) {
-            slice.index = want;
-        }
-        owner.insert(want, *number);
+        swap_slices(&mut table, &section, *number, have, want);
         moved += 1;
     }
     if moved > 0 {
@@ -1291,6 +1289,133 @@ fn arrange(base: usize, pages: &[usize]) {
             "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
         );
     }
+}
+
+/// Number `number`, which has slice `have` of `section`, gets slice `want`,
+/// and whoever had `want` (if a number does) gets `have`. Both slices are
+/// fresh (never committed: zeros to whoever looks), so no title can tell.
+fn swap_slices(table: &mut Pages, section: &Arc<Section>, number: usize, have: usize, want: usize) {
+    let key = |index: usize| (Arc::as_ptr(section) as usize, index);
+    match table.owners.get(&key(want)).copied() {
+        Some(other) => {
+            if let Some(slice) = table.pages.get_mut(&other) {
+                slice.index = have;
+            }
+            table.owners.insert(key(have), other);
+        }
+        None => {
+            table.owners.remove(&key(have));
+        }
+    }
+    if let Some(slice) = table.pages.get_mut(&number) {
+        slice.index = want;
+    }
+    table.owners.insert(key(want), number);
+}
+
+/// Whether the title's pages are given slices of their section in address
+/// order wherever they are first mapped, not only in the 32-bit heap
+/// (`VICTORY_PAGES_IN_ORDER=1`; off by default). For the GPU side's windows
+/// in place (`VICTORY_PORT_VIEWS=1`, `victory_gpu`'s `port`): a window can be
+/// opened as a host heap only if its pages are one run of one section, and
+/// the title takes its 6.1 GiB of pages in one call and maps them a few at a
+/// time in its own order: 14,594 windows were turned down as "scattered",
+/// "holes" or "no view" in run espelho-views-1 (1,320 MB went in place).
+pub(crate) fn in_order() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_PAGES_IN_ORDER").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("the title's pages are given their section's slices in address order where they are first mapped (VICTORY_PAGES_IN_ORDER)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Of [`arrange_in_order`] since the start: pages given another slice, calls
+/// that continued the run of the page below, pages left as they were because
+/// a slice was not fresh, and calls that found nothing to do.
+static IN_ORDER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`IN_ORDER`], for the log.
+pub fn in_order_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| IN_ORDER[i].load(Ordering::Relaxed))
+}
+
+/// With [`in_order`], before `pages` are mapped at `base` (what was there is
+/// unmapped already): the pages are given consecutive slices of their
+/// section, continuing the slice the page just below `base` shows if it is
+/// one of the same section, else from the first page's own slice on. Only
+/// fresh slices are exchanged, as in [`arrange`] (never committed: every page
+/// reads as zeros, and which slice a number names cannot be seen); at the
+/// first page that cannot be given its slice the rest are left as they are.
+/// Lazily mapped views (soft) are left alone: they commit nothing when
+/// mapped.
+fn arrange_in_order(physical: &Physical, base: usize, pages: &[usize]) {
+    let Some(&first_number) = pages.first() else {
+        return;
+    };
+    let mut table = page_table_mut();
+    let Some(first) = table.pages.get(&first_number).cloned() else {
+        return;
+    };
+    let section = first.section.clone();
+    let fresh = |index: usize| {
+        index < section.pages && section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0
+    };
+    // The run of the page below, if this can continue it.
+    let below = base
+        .checked_sub(PAGE)
+        .and_then(|at| physical.slice_at(at))
+        .filter(|s| Arc::ptr_eq(&s.section, &section))
+        .map(|s| s.index + 1)
+        .filter(|&start| start + pages.len() <= section.pages && (start == first.index || fresh(start) && fresh(first.index)));
+    let start = below.unwrap_or(first.index);
+    if start + pages.len() > section.pages {
+        return;
+    }
+    let mut moved = 0u64;
+    for (i, &number) in pages.iter().enumerate() {
+        let want = start + i;
+        let Some(have) = table.pages.get(&number).filter(|s| Arc::ptr_eq(&s.section, &section)).map(|s| s.index) else {
+            break;
+        };
+        if have == want {
+            continue;
+        }
+        if !fresh(have) || !fresh(want) {
+            IN_ORDER[2].fetch_add((pages.len() - i) as u64, Ordering::Relaxed);
+            break;
+        }
+        swap_slices(&mut table, &section, number, have, want);
+        moved += 1;
+    }
+    IN_ORDER[0].fetch_add(moved, Ordering::Relaxed);
+    if below.is_some() {
+        IN_ORDER[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if moved == 0 {
+        IN_ORDER[3].fetch_add(1, Ordering::Relaxed);
+    }
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if calls <= 4 || calls.is_multiple_of(4096) {
+        let [moved, continued, stale, idle] = in_order_stats();
+        tracing::info!(
+            calls,
+            pages_given_another_slice = moved,
+            calls_that_continued_the_page_below = continued,
+            pages_left_not_fresh = stale,
+            calls_with_nothing_to_do = idle,
+            "the title's pages in address order (VICTORY_PAGES_IN_ORDER)"
+        );
+    }
+}
+
+/// Whether `base` lies in a 32-bit graphics reservation that [`arrange`]
+/// keeps in order (renderer port 1).
+fn in_low_reservation(base: usize) -> bool {
+    port_on() && LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(at, len)| at <= base && base < at + len)
 }
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
@@ -1334,6 +1459,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     let Some(pages) = pages else {
         return address;
     };
+    if in_order() && !lazy && !in_low_reservation(base) {
+        arrange_in_order(&physical, base, &pages);
+    }
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
@@ -3008,6 +3136,7 @@ mod tests {
         let mut table = Pages {
             next_page: PAGE_LIMIT - 2 * FRAMES,
             pages: HashMap::new(),
+            owners: HashMap::new(),
         };
         // The last numbers that fit, as before.
         assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));

@@ -156,6 +156,18 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+/// `VICTORY_AMBIENT_CLEAN=1`: the stand-in's light is bounded as in
+/// cool_fox PR #101 (NoLogicAlan, GPL-3.0; not merged there): each place a
+/// cell reads at most 30 a channel, the slow mean of the cells at most 1, and
+/// within 100 m of the eye the estimate replaces what the title's resolve left
+/// (blending back to it by 250 m). On the RX 6600 the user saw rooms go white
+/// and blue where the sun came in, and white blotches on floors (captures of
+/// 2026-11-28 in the logs folder, quadros-*). Off: as before.
+fn clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1"))
+}
+
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
@@ -248,6 +260,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+#ifdef CLEAN
+        // A single channel's spike (blue blobs floating in rooms), per place
+        // (cool_fox PR #101, `VICTORY_AMBIENT_CLEAN`).
+        c = min(c, 30.0);
+#endif
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
@@ -263,7 +280,14 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float3 updated = was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
+#ifdef CLEAN
+    // What is not on screen sends out no more than a plain white wall
+    // (cool_fox PR #101): a sunlit patch or the sky in a window does not
+    // light the whole room white and blue.
+    updated = min(updated, 1.0);
+#endif
+    cells[CELLS] = float4(updated, 1.0);
 }
 #endif
 
@@ -475,7 +499,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#ifdef CLEAN
+    // Within 100 m the estimate alone: what the title's resolve left there
+    // without rays is mostly blocks of the probes' old memory (white and blue
+    // squares on floors and walls where the sun comes in); from 250 m on the
+    // sky's light it holds, as before (cool_fox PR #101).
+    float3 now = lerp(found, max(was, found), saturate((c.z - 100.0) / 150.0));
+#else
     float3 now = max(was, found);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -518,7 +550,9 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        // `VICTORY_AMBIENT_CLEAN=1`: the clamps of cool_fox PR #101 ([`clean`]).
+        let clean = if clean() { "#define CLEAN 1\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{clean}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

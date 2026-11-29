@@ -31,6 +31,9 @@ use windows::core::Interface;
 
 use super::{Library, plan};
 
+/// The PC's FSR upscaler in place of the title's (`VICTORY_FSR_UPSCALE=1`).
+pub(crate) mod upscale;
+
 const LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
 const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 

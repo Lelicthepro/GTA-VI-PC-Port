@@ -160,6 +160,15 @@ pub struct Upscale {
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    /// The title's sharpening (RCAS) strength, if on.
+    pub sharpening: Option<f32>,
+    /// View space units to meters.
+    pub meters: f32,
+    /// The dispatch's own flags (debug views and the like).
+    pub dispatch_flags: u32,
+    /// The largest render and output sizes the title made its context for.
+    pub max_render: [u32; 2],
+    pub max_output: [u32; 2],
 }
 
 // SAFETY: pointers to title objects that live until the list has run (the
@@ -178,6 +187,9 @@ pub const OUTPUT: usize = 6;
 pub enum Taken {
     /// DLSS does it: the title's own must not run.
     Dlss,
+    /// The PC's FSR upscaler does it (`fsr::upscale`): the title's own must
+    /// not run.
+    Fsr,
     /// Only noted for frame generation: the title's own runs.
     Noted,
     /// Neither: the title's own runs. Why, for the log.
@@ -864,13 +876,22 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || fsr::upscale::taking()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
 /// and Streamline loaded).
 pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
+}
+
+/// Whether something of ours takes the title's upscale dispatches at the
+/// sizes the title asks: DLSS ([`upscaling`]) or AMD's FSR of the PC
+/// (`VICTORY_FSR_UPSCALE=1`). Then the title's own FidelityFX context only has
+/// to exist (for its queries), made at a size its shipping FSR4 accepts, so
+/// that the title's output may be another size (`VICTORY_OUTPUT`).
+pub fn upscaling_sized() -> bool {
+    upscaling() || fsr::upscale::taking()
 }
 
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
@@ -1085,6 +1106,11 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    // The PC's FSR where DLSS does not take the upscalings
+    // (`VICTORY_FSR_UPSCALE=1`); the title's own if it cannot.
+    if !upscaling() && fsr::upscale::taking() {
+        return fsr::upscale::upscale(up);
+    }
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
@@ -1438,6 +1464,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
+    fsr::upscale::destroyed(context);
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();

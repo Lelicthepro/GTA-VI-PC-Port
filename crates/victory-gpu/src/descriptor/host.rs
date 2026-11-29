@@ -1330,6 +1330,27 @@ struct Due {
     fresh: Vec<(u64, u32, u64)>,
 }
 
+/// Whether slots never uploaded are served before the looks again at slots
+/// uploaded whole (`VICTORY_TEXTURE_NEW_FIRST=1`; unset: the looks first, as
+/// before), and the looks are at most [`LOOKS_A_PASS`] a pass.
+///
+/// In the open world on an RX 6600 (run 000757, 03:15:51) 7,296 of the 7,374
+/// slots due were such looks, served ahead of the textures never uploaded:
+/// what was black on screen waited behind them (as found in ka1qux/
+/// victory-ka1qux bd797b41, where the "waiting" of a world stayed at ~17,000
+/// for 5 minutes). Partly mapped slots looked at before still go first.
+fn new_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NEW_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// With [`new_first`], the most looks again at slots uploaded whole in a pass
+/// (as ka1qux bd797b41 bounds them).
+const LOOKS_A_PASS: usize = 256;
+
+/// Of [`LOOKS_A_PASS`], how many still go ahead of the slots never uploaded.
+const LOOKS_AHEAD: usize = 32;
+
 impl Due {
     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
     #[cfg(test)]
@@ -1344,16 +1365,34 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+        // With `new_first`: the looks again at slots uploaded whole (those
+        // with what `checked` noted) go after the slots never uploaded.
+        let (looks, again): (Vec<_>, Vec<_>) = if new_first() { again.into_iter().partition(|a| a.3.is_some()) } else { (Vec::new(), again) };
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        // (A few looks ahead all the same: a stream of new textures must not
+        // keep them from ever being made.)
+        for &(_, index, write, checked) in looks.iter().take(LOOKS_AHEAD) {
+            order.push((index, write));
+            known.push(checked);
+        }
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(None);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(None);
             }
+        }
+        for &(_, index, write, checked) in looks.iter().take(LOOKS_A_PASS).skip(LOOKS_AHEAD) {
+            if order.len() >= max {
+                break;
+            }
+            order.push((index, write));
+            known.push(checked);
         }
         order.truncate(max);
         known.resize(order.len(), None);
@@ -3154,7 +3193,7 @@ impl HostHeap {
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
-                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
+                    let ok = i < self.count && !self.sampler && tabled_out() && self.tabled_stamp(i) != 0;
                     (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
                 })
             })
@@ -3173,6 +3212,52 @@ impl HostHeap {
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
+        self.unmake(index);
+        true
+    }
+
+    /// For `crate::shadow::window_evict` (`VICTORY_WINDOW_EVICT=1`): every
+    /// slot showing one of the host buffers `raws` (raw pointers), as (index,
+    /// raw, whether letting it go is safe, whether a draw's table showed it
+    /// after frame `cutoff`). Safe: a title slot a draw read through a table,
+    /// lately (`ever`: at all), which that draw makes again by itself
+    /// ([`HostHeap::mirror_after`] → [`HostHeap::mirror`]). As
+    /// [`HostHeap::slots_showing`] for textures.
+    pub(crate) fn buffer_slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        cutoff: u64,
+        ever: bool,
+    ) -> Vec<(u32, usize, bool, bool)> {
+        self.kept
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                // (A lock to a slot: see `kept`.)
+                let raw = {
+                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                };
+                raws.contains(&raw).then(|| {
+                    let i = i as u32;
+                    let tabled = if ever { self.tabled_stamp(i) & !TABLED_READ != 0 } else { self.tabled_lately(i, frame) };
+                    let ok = i < self.count && !self.sampler && tabled;
+                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+                })
+            })
+            .collect()
+    }
+
+    /// Title slot `index`, a buffer view, goes back to null at once, its
+    /// host copy about to be let go by `crate::shadow::window_evict`: made
+    /// again by the next draw that reads it through a table. True if the
+    /// slot was made.
+    pub(crate) fn buffer_slot_evicted(&self, index: u32) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index).is_none_or(|key| key == 0) {
+            return false;
+        }
         self.unmake(index);
         true
     }
@@ -3197,14 +3282,17 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3520,13 +3608,15 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        if kept.is_none() {
-            null_for(view, self.at(index));
-        }
+        let stand_in = if kept.is_none() {
+            neutral_for(view, self.at(index))
+        } else {
+            None
+        };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep(index, kept.flatten().or(stand_in));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -4092,14 +4182,16 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-            }
+            let stand_in = if kept.is_none() && !self.sampler {
+                neutral_for(&view, self.at(index))
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4128,12 +4220,26 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (a buffer view's slot must show the host copy that is brought
+    /// up to date for it; `crate::draw`'s pass over the heap remakes one that
+    /// does not, with `VICTORY_HEAP_REMAKE_STALE=1`).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+    }
+
+    /// Title slot `index` shows another host copy than the one its view finds
+    /// now (a shorter tail of a window after a longer one was made, a window
+    /// let go and made again): made again from the record at `handle`, over
+    /// the old view (never null in between), so that it shows that copy and
+    /// the other loses the slot that kept it ([`HostHeap::keep`]). The view.
+    pub(crate) fn remake(&self, index: u32, handle: u64) -> Option<View> {
+        {
+            let _made = self.made.lock(index);
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        self.mirror(index, handle, true)
     }
 
     /// What the queue of textures picked by index knows of title slot

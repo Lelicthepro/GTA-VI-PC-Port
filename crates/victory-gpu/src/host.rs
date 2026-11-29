@@ -167,6 +167,11 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
+    // Recovering ([`recovering`]): what has been idle a third of a second
+    // goes, down to nine tenths of the budget.
+    if recovering() {
+        return (RECOVER_IDLE_MS, used.saturating_sub(budget / 100 * RECOVER_TO_PERCENT));
+    }
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
     if used < line.saturating_sub(2 * step) {
@@ -334,6 +339,83 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+/// Recovery (phase 3, E6, run 063038): the card stood at 104-107 % of its
+/// budget the whole run and the frame held (the residency priorities), but
+/// after the map was open half a minute it went to 109 % and, back in the
+/// world, the GPU's part of a frame stayed at 130-400 ms for good: what the
+/// world reads had been moved into the PC's memory while it lay idle, and
+/// the system brings nothing back while the card is over its budget. So
+/// when the card is over its budget and the GPU takes more than
+/// [`RECOVER_GPU_MS`] a frame, for [`RECOVER_FOR_MS`] the sweeps let go of
+/// what has been idle [`RECOVER_IDLE_MS`] down to [`RECOVER_TO_PERCENT`] of
+/// the budget; what is read again is made anew, on the card. A few seconds
+/// of grey textures. `VICTORY_RECOVER=0`: never.
+const RECOVER_GPU_MS: f64 = 80.0;
+const RECOVER_FOR_MS: u64 = 4_000;
+const RECOVER_IDLE_MS: u64 = 300;
+const RECOVER_TO_PERCENT: u64 = 90;
+static RECOVER_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RECOVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the sweeps recover the card now ([`note_gpu_frame`]).
+pub(crate) fn recovering() -> bool {
+    now_ms() < RECOVER_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Once a meter second: the GPU's part of a frame, ms; starts a recovery
+/// when it is long and the card over its budget.
+fn note_gpu_frame(gpu_ms: f64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RECOVER").is_none_or(|v| v != "0")) || gpu_ms < RECOVER_GPU_MS {
+        return;
+    }
+    let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    if used <= budget || recovering() {
+        return;
+    }
+    RECOVER_UNTIL.store(now_ms() + RECOVER_FOR_MS, Ordering::Relaxed);
+    let n = RECOVERIES.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(
+        times = n,
+        gpu_ms = format_args!("{gpu_ms:.0}"),
+        used_mb = used >> 20,
+        budget_mb = budget >> 20,
+        "card recovery: over its budget with the GPU slow; idle textures let go down to {RECOVER_TO_PERCENT} % (VICTORY_RECOVER)"
+    );
+}
+
+/// The residency priority of `object` (a heap or committed resource) when
+/// the card is over its budget and the system chooses what to move into the
+/// PC's memory (`ID3D12Device1::SetResidencyPriority`): render targets, depth
+/// and what shaders write at the most, buffers the card reads every frame
+/// high, sampled textures left at normal (the first to go, and the cheapest:
+/// a texture read across the bus is slower, a render target there stalls the
+/// whole frame). Experimental (phase 3, run 061335): at 106-109 % of the budget
+/// the GPU's part of a frame climbed from 0 to 100-430 ms. Nothing set any
+/// priority before. `VICTORY_RESIDENCY_PRIORITY=0`: none, as before.
+pub(crate) fn prioritize(device: &ID3D12Device, object: &impl Interface, priority: D3D12_RESIDENCY_PRIORITY) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0");
+        tracing::info!(on, "residency priorities: targets, depth and written textures at the most, card buffers high, sampled textures normal (VICTORY_RESIDENCY_PRIORITY)");
+        on
+    }) {
+        return;
+    }
+    let (Ok(device1), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: a live object of the device's; one priority for one object.
+    if unsafe { device1.SetResidencyPriority(1, &Some(object), &priority) }.is_ok() {
+        PRIORITIZED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Objects given a residency priority ([`prioritize`]), since the start.
+pub(crate) static PRIORITIZED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
@@ -455,10 +537,19 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        // After MiniVI (Androtim/MiniVI f3c0c33, GPL-3.0).
+        crate::shadow::trim_snapshot_pool();
+        crate::list::trim_on_pressure();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    if let Some([_, _, shared_budget, shared_used]) = host().and_then(|h| h.video_memory()) {
+        crate::list::trim_on_shared(shared_budget, shared_used);
+    }
     crate::pipeline::trim_library();
+    // (Before the sweep, which then takes the windows whose slots went.)
+    crate::shadow::window_evict();
     crate::shadow::let_go_idle();
+    crate::shadow::release_memory_line();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
@@ -4203,7 +4294,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{FROM_TITLE as SENT_FROM_TITLE, goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4782,6 +4873,14 @@ impl Host {
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // (`crate::shadow::direct`: the copies whose card bytes are compared
+        // after this submission get their CPU side now, before the sends are
+        // taken, so that all of each goes up ahead of its lists.)
+        if crate::shadow::direct() {
+            for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
+                shadow.fill_side(false);
+            }
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4849,7 +4948,11 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        // (A CPU side in plain memory, `shadow::plain_sides`, is
+                        // made only with own sends: it has no buffer to copy from.)
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -7406,7 +7509,7 @@ impl HostList {
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if crate::pool::on() && *first_upload {
+            if crate::pool::on() && *first_upload && crate::pool::pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -9772,6 +9875,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        note_gpu_frame(gpu);
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -9904,16 +10008,19 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
+                if let Some([budget, used, blocks, buffers, targets, line, hard]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
                 {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
+                    // (`VICTORY_TEXTURE_HARD_PERCENT`: the use itself against a line too.)
+                    let over = used >= hard;
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                         {line} MB ({:.1} % of a budget of {budget} MB){}: {}",
                         line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < line { "room" } else { "no room, new textures wait" }
+                        if hard < u64::MAX >> 20 { format!(", and {used} MB in use against a hard line of {hard} MB") } else { String::new() },
+                        if weighed < line && !over { "room" } else { "no room, new textures wait" }
                     );
                 }
                 let [looks, mapped, same, staged, all, made, views] =
@@ -10144,6 +10251,8 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::shadow_skip::line(frames);
+            crate::resource::host_texture_line();
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -10174,10 +10283,13 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
-        let text = match crate::streamline::shown_per_frame() {
+        let mut text = match crate::streamline::shown_per_frame() {
             1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
             per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
+        if crate::shadow_skip::skipping() {
+            text.push_str(" SEM SOMBRA");
+        }
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -10528,6 +10640,7 @@ impl Host {
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
+            crate::shadow_skip::key();
             p.menu.frame();
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11031,6 +11144,12 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        // (The card reads its copies of title buffers and windows every frame.)
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            prioritize(&self.device, b, D3D12_RESIDENCY_PRIORITY_HIGH);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {

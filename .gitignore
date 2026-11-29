@@ -84,3 +84,6 @@ Thumbs.db
 # What the F1 menu saved
 /victory-settings.txt
 /victory-settings.*.txt
+
+# Caminho do jogo de quem usa o Jogar-VIctory-Poors.cmd (pessoal)
+/caminho-do-jogo.txt
