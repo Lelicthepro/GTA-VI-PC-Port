@@ -31,7 +31,7 @@ Só foi testado nesse PC. Em outro, os números mudam.
 
 | | VIctory-NVIDIA (base) neste PC | **Poor's Edition** |
 |---|---|---|
-| Fantasma / rastros / quadrados pretos ao girar a câmera | sim (FSR4 traduzido do jogo) | **não** (FSR 3.1 de PC da AMD) |
+| Fantasma / rastros / quadrados pretos ao girar a câmera | sim (FSR4 traduzido do jogo) | **não** (o FSR de PC da AMD) |
 | Imagem | 720p, borrada | **saída 1080p** (3D em 1280×720 + FSR), HUD nítido |
 | Modelos esticando pela tela | sim | **corrigido** |
 | fps na rua / de carro | 6–9 | **8–15** (depende para onde olha: o lado da cidade pesa mais) |
@@ -99,9 +99,12 @@ Teclas: **F6** liga/desliga o modo *sem sombra*, **F1** abre o menu da camada, *
 Tudo com chave própria (`VICTORY_...`), comentada no código onde é lida. O atalho liga o conjunto que funcionou melhor.
 
 **Imagem**
-- **FSR 3.1 de PC da AMD no lugar do FSR4 traduzido do jogo** (`VICTORY_FSR_UPSCALE=1`, `streamline/fsr/upscale.rs`): cada
+- **O FSR de PC da AMD no lugar do FSR4 do Xbox traduzido** (`VICTORY_FSR_UPSCALE=1`, `streamline/fsr/upscale.rs`): cada
   upscale do jogo é gravado pelo FidelityFX de PC com as entradas do jogo (vetores, jitter, câmera). Fim do fantasma. Ideia do
   DexNom / Marvisak #730.
+  **A versão quem escolhe é a DLL da AMD, pela placa**: na RX 6600 ela usou a "4.1.2"; nas RX 9000 (RDNA4) ela pode usar
+  o FSR 4 com IA que essas placas aceleram. O que saiu foi o FSR4 **do Xbox** traduzido pela camada (o do fantasma), que
+  não é o mesmo FSR 4 de PC.
 - **Modelos esticando corrigidos**: o *renderer port 2* (marca os registros de descritores que o jogo escreve) perdia ~300
   registros por frame porque as cópias (`memcpy`) só marcavam registros inteiros: agora marcam todo registro que tocam, e a
   varredura de reserva olha 64 páginas por frame.
@@ -153,7 +156,7 @@ Isto é uma árvore de trabalho de muita gente, com um pouco por cima:
 ## English summary
 
 **VIctory Poor's Edition** is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) tuned for a
-**budget AMD PC: RX 6600 8 GB, Ryzen 5 5600G, 16 GB DDR4-2400, Windows 10**. On that PC: no ghosting (AMD's PC FSR 3.1
+**budget AMD PC: RX 6600 8 GB, Ryzen 5 5600G, 16 GB DDR4-2400, Windows 10**. On that PC: no ghosting (AMD's own PC FSR upscaler
 replaces the translated FSR4), 1080p output, no stretched models, **8–15 fps outside and 15–20 indoors**, and **~1.5 stutters a
 minute instead of ~6.4** (textures cut from 4 MB blocks, residency priorities, CPU sides of card copies left unfilled). Still
 open: the 8 GB card goes over its budget in the city (sometimes 1–2 fps, especially after the map). Needs a DirectX 12
