@@ -159,15 +159,18 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(BTreeMap<u64, u64>, u64);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges(BTreeMap::from([(0, size)]), size)
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        if len > self.1 {
+            return None;
+        }
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
@@ -179,10 +182,13 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
+        self.1 -= len;
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
+        // Count only the returned bytes, not the already-free neighbours.
+        self.1 += len;
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -202,12 +208,12 @@ impl Ranges {
     /// Whether [`Ranges::take`] would find a place for `len` bytes at a
     /// multiple of `align`.
     fn fits(&self, len: u64, align: u64) -> bool {
-        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+        len <= self.1 && self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
     }
 
     /// The free bytes.
     fn free(&self) -> u64 {
-        self.0.values().sum()
+        self.1
     }
 }
 
@@ -302,10 +308,13 @@ impl<B: Clone> Pool<B> {
             for (i, block) in self.blocks.iter().enumerate() {
                 if let Some(block) = block
                     && ripe.is(block)
-                    && block.free.fits(len, align)
                 {
                     let free = block.free.free();
-                    if best.is_none_or(|(least, _)| free < least) {
+                    // A fuller eligible block already found wins ties, as before.
+                    // Avoid walking the free-range tree of candidates that cannot win.
+                    if free >= len && best.is_none_or(|(least, _)| free < least)
+                        && block.free.fits(len, align)
+                    {
                         best = Some((free, i));
                     }
                 }
@@ -1065,6 +1074,37 @@ mod tests {
         assert!(b.free() < a.free());
         assert!(!b.fits(BLOCK / 2, 1));
         assert_eq!(a.free() + b.free(), BLOCK / 2 + BLOCK / 4);
+    }
+
+    #[test]
+    fn cached_free_bytes_match_ranges_after_fragmentation_and_coalescing() {
+        let mut r = Ranges::new(4096);
+        let mut live = Vec::new();
+        let mut seed = 7u32;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if !live.is_empty() && seed % 3 == 0 {
+                let i = (seed as usize) % live.len();
+                let (at, len) = live.swap_remove(i);
+                r.give(at, len);
+            } else {
+                let len = 1 + u64::from(seed % 256);
+                let align = 1u64 << ((seed >> 8) % 7);
+                let fits = r.fits(len, align);
+                let at = r.take(len, align);
+                assert_eq!(fits, at.is_some());
+                if let Some(at) = at {
+                    assert_eq!(at % align, 0);
+                    assert!(live.iter().all(|&(other, size)| at + len <= other || other + size <= at));
+                    live.push((at, len));
+                }
+            }
+            assert_eq!(r.free(), r.0.values().sum::<u64>());
+            assert_eq!(r.free() + live.iter().map(|&(_, len)| len).sum::<u64>(), 4096);
+        }
+        for (at, len) in live { r.give(at, len); }
+        assert_eq!(r.free(), 4096);
+        assert!(r.whole(4096));
     }
 
     #[test]
