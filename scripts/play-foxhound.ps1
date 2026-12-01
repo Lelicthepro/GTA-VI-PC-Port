@@ -112,8 +112,43 @@ param(
     # down in the open world (run 053230: the shared memory grew 4.2 -> 7.6 GB in 2.5 min while running, RAM at
     # its end, 84,000 pages a second read). Then give quality back step by step until it breaks.
     [switch]$Max,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # Internal F1 restart transport: data only, never evaluated as PowerShell code.
+    [string]$RestartProfile
 )
+# Restore the original explicit arguments before applying saved menu choices.
+# JSON inside Base64 keeps nested -More values, quotes and spaces intact.
+if ($RestartProfile) {
+    $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RestartProfile)) | ConvertFrom-Json
+    $restored = @{ Exe = $Exe }
+    foreach ($entry in $decoded.PSObject.Properties) {
+        $name = $entry.Name
+        if ($name -in 'Exe', 'RestartProfile', 'Preload' -or -not $MyInvocation.MyCommand.Parameters.ContainsKey($name)) {
+            throw "Invalid restart profile argument: $name"
+        }
+        if ($name -eq 'More') {
+            $overrides = @{}
+            foreach ($pair in $entry.Value.PSObject.Properties) { $overrides[$pair.Name] = $pair.Value }
+            $restored[$name] = $overrides
+        } elseif ($MyInvocation.MyCommand.Parameters[$name].ParameterType -eq [System.Management.Automation.SwitchParameter]) {
+            if ($entry.Value -isnot [bool]) { throw "Invalid restart switch: $name" }
+            $restored[$name] = $entry.Value
+        } else {
+            $restored[$name] = $entry.Value
+        }
+    }
+    & $PSCommandPath @restored
+    return
+}
+# Capture only explicitly bound options (not values changed by the menu or
+# defaults). Preload is one-shot and is requested separately by the menu.
+$restartOptions = @{}
+foreach ($name in $PSBoundParameters.Keys) {
+    if ($name -in 'Exe', 'RestartProfile', 'Preload') { continue }
+    $value = $PSBoundParameters[$name]
+    $restartOptions[$name] = if ($value -is [System.Management.Automation.SwitchParameter]) { $value.IsPresent } else { $value }
+}
+$restartToken = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $restartOptions -Compress -Depth 8)))
 $repo = Split-Path $PSScriptRoot -Parent
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
@@ -346,7 +381,7 @@ if ($Perfil8GB) {
         # is over 85 % of its budget (list.rs `trim_on_shared`): rare, unlike the trim each second under RAM pressure.
         $settings.VICTORY_LIST_SHARED_TRIM_PERCENT = '85'
     }
-    if (-not $PSBoundParameters.ContainsKey('Fps') -and $fpsWanted -ge 1000) { $fpsWanted = 30 }
+    if (-not $PSBoundParameters.ContainsKey('Fps') -and -not $menu.Contains('VICTORY_MENU_FPS') -and $fpsWanted -ge 1000) { $fpsWanted = 30 }
 }
 if ($InPlace) {
     $settings.VICTORY_INPLACE = '1'
@@ -359,14 +394,16 @@ if ($WindowKB -gt 0) { $settings.VICTORY_WINDOW_KB = [string]$WindowKB }
 if ($WindowTails) { $settings.VICTORY_WINDOW_TAILS = '1' }
 if ($WindowShare) { $settings.VICTORY_WINDOW_SHARE = '1' }
 if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted) }
+foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# Saved menu choices override the base profile only for keys explicitly saved.
+# All other launcher overrides remain intact across a restart.
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
-# (-More is not carried over a restart from the menu).
+# Keep the original argument profile, including -More, for every restart.
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
@@ -375,7 +412,7 @@ $settings.VICTORY_MENU_FG_TYPE = $FgType
 $settings.VICTORY_MENU_FPS = [string]$fpsWanted
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })"
+$settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -RestartProfile $restartToken"
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
