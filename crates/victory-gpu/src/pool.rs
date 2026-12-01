@@ -37,6 +37,8 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+// Keep the host upload pool's emergency limit separate from the VRAM pool.
+static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -45,6 +47,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
+    let staging_limit = staging_spares(limit, pressure, crate::residency::critical_commit());
+    // Publish even if the allocator is currently holding the staging lock.
+    STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -52,13 +57,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            1
-        } else {
-            limit
-        };
         pool.reclaim(tick, staging_limit, true);
     }
     if stats_on() {
@@ -74,6 +72,10 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
+}
+
+fn staging_spares(texture_limit: usize, pressure: bool, critical: bool) -> usize {
+    if critical { 0 } else if pressure { 1 } else { texture_limit.min(STAGING_KEPT) }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -252,6 +254,7 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    staging_policy: bool,
     /// The bytes of each block; 0: [`BLOCK`] ([`texture_block`] sets the
     /// texture blocks' at their first use).
     block: u64,
@@ -259,7 +262,11 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, block: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, staging_policy: false, block: 0 }
+    }
+
+    const fn new_staging() -> Pool<B> {
+        Pool { staging_policy: true, ..Self::new(STAGING_KEPT) }
     }
 
     /// The bytes of each of its blocks.
@@ -388,7 +395,8 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        let limit = if self.staging_policy { &STAGING_SPARES } else { &SPARES };
+        self.reclaim(now, limit.load(Ordering::Relaxed), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -471,7 +479,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new_staging());
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1104,6 +1112,15 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn staging_spares_obey_host_pressure_independently_of_vram() {
+        assert_eq!(staging_spares(SPARE_KEPT, false, false), STAGING_KEPT);
+        assert_eq!(staging_spares(SPARE, false, false), SPARE);
+        assert_eq!(staging_spares(SPARE_KEPT, true, false), 1);
+        assert_eq!(staging_spares(SPARE_KEPT, false, true), 0);
+        assert_eq!(staging_spares(SPARE_KEPT, true, true), 0);
     }
 
     #[test]
