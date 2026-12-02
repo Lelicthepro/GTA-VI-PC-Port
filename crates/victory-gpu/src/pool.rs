@@ -45,9 +45,20 @@ static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let keep = crate::host::keep_freed() && !pressure;
+    let critical = crate::residency::critical_commit();
+    let previous = (SPARES.load(Ordering::Relaxed), STAGING_SPARES.load(Ordering::Relaxed));
+    let (limit, staging_limit) = if adaptive_pool() {
+        adaptive_spares(memory, keep, pressure, critical, previous)
+    } else {
+        let limit = spares(memory, keep);
+        (limit, staging_spares(limit, pressure, critical))
+    };
     SPARES.store(limit, Ordering::Relaxed);
-    let staging_limit = staging_spares(limit, pressure, crate::residency::critical_commit());
+    if adaptive_pool() && previous != (limit, staging_limit) {
+        tracing::info!(texture_spares = limit, staging_spares = staging_limit,
+            pressure, critical, "adaptive idle pool limits changed");
+    }
     // Publish even if the allocator is currently holding the staging lock.
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();
@@ -76,6 +87,45 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 
 fn staging_spares(texture_limit: usize, pressure: bool, critical: bool) -> usize {
     if critical { 0 } else if pressure { 1 } else { texture_limit.min(STAGING_KEPT) }
+}
+
+// Experimental policy: trim idle blocks only; never shorten REST, evict live
+// allocations, or replace the pool's existing synchronization checks.
+fn adaptive_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_POOL").is_some_and(|v| v == "1"))
+}
+
+fn under(used: u64, budget: u64, percent: u64) -> bool {
+    budget != 0 && u128::from(used) * 100 < u128::from(budget) * u128::from(percent)
+}
+
+fn adaptive_spares(
+    memory: Option<[u64; 4]>, keep: bool, pressure: bool, critical: bool,
+    previous: (usize, usize),
+) -> (usize, usize) {
+    // Drop high texture retention at 85%, and only restore it below 75%.
+    // Preserve the existing minimum texture spare count.
+    let limit = match memory {
+        Some([budget, used, ..]) if keep && !pressure && !critical
+            && under(used, budget, if previous.0 == SPARE_KEPT { 85 } else { 75 }) => SPARE_KEPT,
+        _ => SPARE,
+    };
+    let normal = staging_spares(limit, pressure, critical);
+    if critical { return (limit, 0); }
+    let staging = match memory {
+        Some([_, _, budget, used]) if budget != 0 => {
+            // Non-local budget matters even if OS commit has room.
+            // Retain zero idle blocks above 95% until below 85%.
+            if !under(used, budget, 95) || (previous.1 == 0 && !under(used, budget, 85)) {
+                0
+            } else if !under(used, budget, 85) || (previous.1 <= 1 && !under(used, budget, 75)) {
+                normal.min(1)
+            } else { normal }
+        }
+        _ => normal,
+    };
+    (limit, staging)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -1152,6 +1202,21 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn adaptive_spares_respect_local_and_shared_budget_hysteresis() {
+        let policy = |local, shared, previous| adaptive_spares(Some([100, local, 100, shared]), true, false, false, previous);
+        assert_eq!(policy(74, 70, (SPARE, 0)), (SPARE_KEPT, STAGING_KEPT));
+        assert_eq!(policy(84, 84, (SPARE_KEPT, STAGING_KEPT)), (SPARE_KEPT, STAGING_KEPT));
+        assert_eq!(policy(85, 85, (SPARE_KEPT, STAGING_KEPT)), (SPARE, 1));
+        assert_eq!(policy(80, 80, (SPARE, 1)), (SPARE, 1));
+        assert_eq!(policy(70, 95, (SPARE, 1)), (SPARE_KEPT, 0));
+        assert_eq!(policy(70, 90, (SPARE_KEPT, 0)), (SPARE_KEPT, 0));
+        assert_eq!(policy(70, 84, (SPARE_KEPT, 0)), (SPARE_KEPT, 1));
+        assert_eq!(policy(70, 74, (SPARE_KEPT, 1)), (SPARE_KEPT, STAGING_KEPT));
+        assert_eq!(adaptive_spares(Some([100, 10, 100, 10]), true, false, true, (SPARE_KEPT, STAGING_KEPT)), (SPARE, 0));
+        assert_eq!(adaptive_spares(Some([0, 0, 0, 0]), true, false, false, (SPARE_KEPT, STAGING_KEPT)), (SPARE, SPARE));
     }
 
     #[test]
