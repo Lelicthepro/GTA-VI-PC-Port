@@ -125,3 +125,15 @@ Fuentes de implementación y perfilado: [DXVK](https://github.com/doitsujin/dxvk
 [PIX](https://learn.microsoft.com/en-us/windows/pix/timing-captures/timing-captures-overview),
 [RGP](https://gpuopen.com/rgp/) y
 [PresentMon](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md).
+
+Para contrastar registros anteriores sin combinar sus percentiles:
+
+```powershell
+$log = Read-Host 'Ruta del log de una sesión anterior'
+py -3 scripts/perf-ab.py audit-log $log
+```
+
+El resumen conserva los contadores de trabajo ejecutado, dibujos descartados,
+tráfico y última muestra acumulada del caché de shaders. Los percentiles por
+ventana del runtime siguen siendo estadísticas por ventana. Para decidir
+aceptación usa los percentiles globales del CSV de PresentMon.

@@ -41,6 +41,14 @@ LOG_FIELDS = {
     "texture_worker_sum_ms": r"texture refreshes per frame, all threads: ([\d.]+)",
     "descriptor_range_publications": r"\(([\d.]+) range publications\)",
     "compare_passes": r"(\d+) compare passes",
+    "draws_per_frame": r"([\d.]+) draws/frame, dropped",
+    "draws_without_pipeline_per_frame": r"dropped ([\d.]+) without a host pipeline",
+    "indirect_drops_per_frame": r"without a host pipeline \([^)]*\) and ([\d.]+) indirect",
+    "frame_window_median_ms": r"frame times: \d+ frames, median ([\d.]+)",
+    "frame_window_p95_ms": r"frame times: .*? p95 ([\d.]+)",
+    "frame_window_p99_ms": r"frame times: .*? p99 ([\d.]+)",
+    "texture_copy_mb_per_frame": r"textures [\d.]+ ms ([\d.]+) MB;",
+    "shader_copy_back_mb_per_frame": r"[\d.]+ copying back ([\d.]+) MB",
 }
 
 
@@ -215,6 +223,13 @@ def log_metrics(text):
     budgets = re.findall(r"the card (\d+) MB in use of a budget of (\d+) MB", text)
     if budgets:
         result["local_peak_over_budget_reported_mb"] = max(int(used) - int(budget) for used, budget in budgets)
+    shader_cache = re.findall(r"shaders from the cache and translated so far hits=(\d+) misses=(\d+)", text)
+    if shader_cache:
+        hits, misses = map(int, shader_cache[-1])
+        result["shader_cache_last_cumulative_sample"] = {"hits": hits, "misses": misses}
+    frames = re.findall(r"frame times: (\d+) frames", text)
+    if frames:
+        result["frames_in_logged_windows"] = sum(map(int, frames))
     return result
 
 
@@ -250,7 +265,9 @@ def run_trial(args, profile, session, name, build, directory, order):
                        "--no_console_stats", "--timed", str(args.seconds), "--terminate_after_timed",
                        "--terminate_on_proc_exit", "--output_file", str(directory / "presents.csv")]
             save(directory / "run.json", dict(variant=name, order=order, pid=process.pid, build=build,
-                                              command=command, presentmon=monitor))
+                                              command=command, presentmon=monitor,
+                                              config_sha256=digest(session / "victory.toml"),
+                                              effective_env={k: v for k, v in env.items() if k.startswith("VICTORY_")}))
             time.sleep(args.warmup)
             if process.poll() is not None:
                 raise ValueError(f"VIctory exited with code {process.returncode} before capture. See {log}")
@@ -383,6 +400,8 @@ def main():
     live.add_argument("--pairs", type=int, choices=range(1, 21), default=4, metavar="1..20")
     summary = commands.add_parser("report")
     summary.add_argument("session", type=Path)
+    audit = commands.add_parser("audit-log", help="Summarize existing runtime logs without mixing session percentiles")
+    audit.add_argument("logs", nargs="+", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "prepare":
@@ -391,8 +410,12 @@ def main():
             if args.seconds < 30 or args.warmup < 10:
                 raise ValueError("Capture at least 30 s with a warm-up of at least 10 s")
             capture(args)
-        else:
+        elif args.command == "report":
             report(args.session)
+        else:
+            for path in args.logs:
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                print(json.dumps({"log": str(path), "lines": len(text.splitlines()), "telemetry": log_metrics(text)}, indent=2))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Performance validation: {error}", file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

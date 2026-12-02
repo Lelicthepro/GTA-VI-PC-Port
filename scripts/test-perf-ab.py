@@ -93,5 +93,22 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result, {"local_peak_over_budget_reported_mb": 242})
 
 
+    def test_log_counters_keep_summary_windows_and_cache_samples_distinct(self):
+        result = perf_ab.log_metrics(
+            "frame times: 7 frames, median 140.2 ms, p95 200.0, p99 300.0\n"
+            "frame times: 3 frames, median 241.0 ms, p95 305.0, p99 305.0\n"
+            "shaders from the cache and translated so far hits=24 misses=1\n"
+            "shaders from the cache and translated so far hits=37 misses=2\n"
+            "1.0 fps, 90.0 ms/frame (1.0 preparing: copies 8.0 ms 12.0 MB, "
+            "textures 14.0 ms 30.0 MB; 1.0 on the GPU; 9.0 copying back 0.7 MB), "
+            "961 draws/frame, dropped 212 without a host pipeline (0 being made) and 299 indirect"
+        )
+        self.assertEqual(result["frames_in_logged_windows"], 10)
+        self.assertEqual(result["frame_window_p95_ms"]["median"], 252.5)
+        self.assertEqual(result["shader_cache_last_cumulative_sample"], {"hits": 37, "misses": 2})
+        self.assertEqual(result["draws_per_frame"]["median"], 961)
+        self.assertEqual(result["shader_copy_back_mb_per_frame"]["median"], 0.7)
+
+
 if __name__ == "__main__":
     unittest.main()
