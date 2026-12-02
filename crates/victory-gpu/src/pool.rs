@@ -322,7 +322,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn new_staging() -> Pool<B> {
-        Pool { staging_policy: true, ..Self::new(STAGING_KEPT) }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most: STAGING_KEPT, retry_growth_at: 0, staging_policy: true, block: 0 }
     }
 
     /// The bytes of each of its blocks.
