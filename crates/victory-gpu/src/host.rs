@@ -2805,6 +2805,39 @@ impl DeferredPlan {
     }
 }
 
+#[cfg(test)]
+mod deferred_plan_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_spans_keep_first_seen_order_and_write_indices_follow_splices() {
+        let first = crate::shadow::Shadow::unbacked(0x10000, std::ptr::null_mut(), 4096, false);
+        let second = crate::shadow::Shadow::unbacked(0x20000, std::ptr::null_mut(), 4096, false);
+        let mut deferred = Deferred::default();
+        deferred.copies.extend([
+            Step::Refresh(first.clone(), 0x10100, 0x100),
+            Step::GpuWrite(second.clone(), 0x20200, 64),
+            Step::Refresh(second.clone(), 0x20200, 64),
+            Step::Refresh(first.clone(), 0x10000, 0x20),
+        ]);
+
+        assert_eq!(deferred.plan().writes, [1]);
+        let spans = &deferred.plan().refreshes;
+        assert_eq!(spans.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(&spans[0].0, &first));
+        assert_eq!((spans[0].1, spans[0].2), (0x10000, 0x10200));
+        assert!(std::sync::Arc::ptr_eq(&spans[1].0, &second));
+
+        deferred.plan = None;
+        deferred.copies.insert(0, Step::Refresh(second.clone(), 0x20000, 16));
+        assert_eq!(deferred.plan().writes, [2]);
+        let spans = &deferred.plan().refreshes;
+        assert!(std::sync::Arc::ptr_eq(&spans[0].0, &second));
+        assert_eq!((spans[0].1, spans[0].2), (0x20000, 0x20240));
+        assert_eq!(deferred.gpu_writes().count(), 1);
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
