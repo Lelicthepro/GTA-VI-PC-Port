@@ -3333,17 +3333,23 @@ mod piece_tests {
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
-fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+fn stale_pages_in<'a>(
+    base: usize,
+    copied: &'a [u64],
+    a: usize,
+    e: usize,
+    written: &'a [(usize, u64)],
+) -> impl Iterator<Item = usize> + 'a {
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base + copied.len());
+    // The journal returns pages in order. Advance its cursor once instead
+    // of searching the same write list again for each page in the copy.
+    let mut writes = written[written.partition_point(|&(page, _)| page < first)..].iter().peekable();
+    (first..last).filter(move |&page| {
+        let taken = copied[page - base];
+        let write = writes.next_if(|&&(written_page, _)| written_page == page);
+        taken == 0 || write.is_some_and(|&(_, epoch)| epoch > taken)
+    })
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -3461,10 +3467,21 @@ mod stale_tests {
         // Page 0x101 was never taken; page 0x102 was written after it was
         // taken, page 0x103 before.
         let written = [(0x102, 6), (0x103, 4)];
-        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written).collect::<Vec<_>>(), [0x101, 0x102]);
         // Part of a page counts as the page; pages outside the copy do not.
-        assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
-        assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]).collect::<Vec<_>>(), [0x101]);
+        assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).next().is_none());
+    }
+
+    #[test]
+    fn cursor_consumes_writes_on_uncopied_pages_and_respects_copy_bounds() {
+        let base = 10;
+        let copied = [0, 5, 6, 8, 8];
+        let written = [(9, 20), (10, 7), (11, 5), (12, 7), (14, 3), (15, 20)];
+        let pages = stale_pages_in(base, &copied, 9 * PAGE, 16 * PAGE, &written);
+        assert!(pages.eq([10, 12]));
+        let pages = stale_pages_in(base, &copied, 11 * PAGE + 1, 13 * PAGE, &written);
+        assert!(pages.eq([12]));
     }
 }
 
@@ -4362,7 +4379,7 @@ impl Shadow {
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            Some((_, written)) => stale_pages_in(base, &copied, a, e, &written).next().is_some(),
             None => true,
         })
     }
@@ -4428,7 +4445,7 @@ impl Shadow {
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                stale_pages_in(base, &copied, a, e, &written).collect()
             };
             if stale.is_empty() {
                 continue;
