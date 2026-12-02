@@ -2262,37 +2262,37 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     if WALKING.swap(true, Relaxed) {
         return;
     }
-    let began = std::time::Instant::now();
-    // (The last: made level by level, its bytes are those of its tiles.)
-    let mut copies: Vec<(usize, ResourceDesc, u64, bool)> = Vec::new();
-    // Textures the title fills without a host copy: never one, one let go.
-    let mut without = [0u64; 2];
-    {
-        let all = textures();
-        for &at in all.iter() {
-            // SAFETY: as in `let_go_idle`.
-            let r = unsafe { &*(at as *const Resource) };
-            if !fills(&r.desc) {
-                continue;
-            }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            match made.as_ref() {
-                Some((host, _)) => copies.push(match &host.tiled {
-                    Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
-                    None => (r.data() as usize, r.desc, host.bytes, false),
-                }),
-                None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
+    let walk = move || {
+        let began = std::time::Instant::now();
+        // (The last: made level by level, its bytes are those of its tiles.)
+        let mut copies: Vec<(usize, ResourceDesc, u64, bool)> = Vec::new();
+        // Textures the title fills without a host copy: never one, one let go.
+        let mut without = [0u64; 2];
+        {
+            let all = textures();
+            for &at in all.iter() {
+                // SAFETY: as in `let_go_idle`.
+                let r = unsafe { &*(at as *const Resource) };
+                if !fills(&r.desc) {
+                    continue;
+                }
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                match made.as_ref() {
+                    Some((host, _)) => copies.push(match &host.tiled {
+                        Some(tiled) => (r.data() as usize, r.desc, tiled.given_bytes(), true),
+                        None => (r.data() as usize, r.desc, host.bytes, false),
+                    }),
+                    None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
+                }
             }
         }
-    }
-    let kinds = KINDS.each_ref().map(|k| k.load(Relaxed));
-    let mut since = [0u64; 5];
-    for ((slot, now), before) in since.iter_mut().zip([kinds[2], kinds[3], kinds[4], kinds[5], kinds[6]]).zip(&BEFORE) {
-        *slot = now.saturating_sub(before.swap(now, Relaxed));
-    }
-    let video = crate::host::host().and_then(|h| h.video_memory());
-    let noted_us = began.elapsed().as_micros() as u64;
-    let walk = move || {
+        let kinds = KINDS.each_ref().map(|k| k.load(Relaxed));
+        let mut since = [0u64; 5];
+        for ((slot, now), before) in since.iter_mut().zip([kinds[2], kinds[3], kinds[4], kinds[5], kinds[6]]).zip(&BEFORE) {
+            *slot = now.saturating_sub(before.swap(now, Relaxed));
+        }
+        let video = crate::host::host().and_then(|h| h.video_memory());
+        let noted_us = began.elapsed().as_micros() as u64;
         fn texels(m: &texture::Mip) -> u64 {
             u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
         }
@@ -2398,7 +2398,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
              all mapped {never_whole_mb} MB, {never_part} in part {never_part_mb} MB mapped, {never_none} not mapped); {gone_n} whose host \
              copy was let go ({gone_mb} MB: {gone_whole} all mapped {gone_whole_mb} MB, {gone_part} in part {gone_part_mb} MB mapped, \
              {gone_none} not mapped); since the line before: {let_go} host copies let go {let_go_mb} MB, {again} made again {again_mb} MB, \
-             {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own; of the host \
+             {made} made in all; snapshot on the worker took {noted_us} us, the mapping walk {walk_ms} ms; of the host \
              copies {by_level_n} are made level by level and hold {by_level_mb} MB of tiles (in the MB alive, not in the levels not mapped)"
         );
         WALKING.store(false, Relaxed);
