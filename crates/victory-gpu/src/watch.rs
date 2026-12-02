@@ -118,6 +118,28 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+// Sort by the first page, retaining only intervals not contained in a
+// preceding interval. This preserves exactly the old "one asked range
+// contains the request" predicate, including holes and adjacent ranges.
+// Ends are then strictly increasing, so one binary search is sufficient.
+fn index_ahead(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut furthest = None;
+    ranges.retain(|&(_, end)| {
+        if furthest.is_some_and(|last| last >= end) {
+            false
+        } else {
+            furthest = Some(end);
+            true
+        }
+    });
+}
+
+fn ahead_contains(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let n = ranges.partition_point(|&(start, _)| start <= first);
+    n != 0 && last <= ranges[n - 1].1
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
@@ -362,6 +384,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
+    index_ahead(&mut asked);
     j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -586,6 +609,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
+    index_ahead(&mut ahead);
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
 }
@@ -660,9 +684,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +703,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,12 +787,18 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // Most descriptor-buffer views cover one page. A point lookup avoids
+    // constructing a tree range iterator and scanning the copied slice.
+    if taken.len() == 1 {
+        let seen = taken[0].max(ranged);
+        return seen != 0 && j.written.get(&first).is_none_or(|&write| write <= seen);
+    }
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
@@ -5282,5 +5310,49 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+}
+
+
+#[cfg(test)]
+mod indexed_ahead_tests {
+    use super::{ahead_contains, index_ahead};
+
+    #[test]
+    fn index_preserves_original_containment_for_nested_and_adjacent_ranges() {
+        let input = vec![(20, 40), (0, 9), (3, 5), (9, 20), (20, 40), (25, 30), (35, 44)];
+        let mut indexed = input.clone();
+        index_ahead(&mut indexed);
+        for first in 0..50 {
+            for last in first..=50 {
+                assert_eq!(
+                    ahead_contains(&indexed, first, last),
+                    input.iter().any(|&(a, b)| a <= first && last <= b),
+                    "{first}..{last}"
+                );
+            }
+        }
+        assert!(!ahead_contains(&indexed, 8, 10));
+        assert!(ahead_contains(&indexed, 20, 40));
+    }
+
+    #[test]
+    fn index_matches_linear_search_under_fragmented_workloads() {
+        let mut seed = 41u32;
+        let mut input = Vec::new();
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let start = (seed as usize) % 65536;
+            input.push((start, start + 1 + ((seed >> 16) as usize % 128)));
+        }
+        let mut indexed = input.clone();
+        index_ahead(&mut indexed);
+        for _ in 0..8192 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let first = (seed as usize) % 65536;
+            let last = first + 1 + ((seed >> 16) as usize % 256);
+            assert_eq!(ahead_contains(&indexed, first, last),
+                input.iter().any(|&(a, b)| a <= first && last <= b));
+        }
     }
 }
