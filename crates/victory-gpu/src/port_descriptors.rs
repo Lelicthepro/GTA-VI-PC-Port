@@ -35,6 +35,8 @@
 //! until the fallback looks at its page; nothing reads such a slot as a
 //! descriptor (the title wrote no descriptor there).
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// Whether renderer port #2 is on.
@@ -97,6 +99,8 @@ struct Adopted {
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
     writers: &'static [AtomicUsize],
+    // Per heap, so pending ranges cannot survive release or be replayed on another heap.
+    copy_ranges: Mutex<BTreeMap<u32, u32>>,
 }
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
@@ -125,7 +129,7 @@ fn adopt_now(start: u64, count: u32) -> bool {
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, chunks, writers, copy_ranges: Mutex::new(BTreeMap::new()) });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -173,7 +177,72 @@ pub(crate) fn mark(handle: u64) {
 
 /// Whether slot `index`'s mark is set (told, not yet taken).
 fn marked(a: &Adopted, index: u32) -> bool {
-    a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0)
+    if a.slots.get(index as usize).is_some_and(|s| s.load(Acquire) != 0) {
+        return true;
+    }
+    let ranges = a.copy_ranges.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.range(..=index).next_back().is_some_and(|(_, &end)| index < end)
+}
+
+// Half-open intervals, always disjoint and nonadjacent. The map is bounded
+// by the number of slots in this heap, even if the producer outruns take().
+fn insert_range(ranges: &mut BTreeMap<u32, u32>, mut first: u32, mut end: u32) {
+    if first >= end { return; }
+    if let Some((&lo, &hi)) = ranges.range(..=first).next_back() {
+        if hi >= first {
+            first = lo;
+            end = end.max(hi);
+            ranges.remove(&lo);
+        }
+    }
+    while let Some((&lo, &hi)) = ranges.range(first..).next() {
+        if lo > end { break; }
+        end = end.max(hi);
+        ranges.remove(&lo);
+    }
+    ranges.insert(first, end);
+}
+
+fn push_run(runs: &mut Vec<(u32, u32)>, first: u32, count: u32) {
+    if let Some((at, len)) = runs.last_mut() {
+        let end = *at + *len;
+        if first <= end {
+            *len = end.max(first + count) - *at;
+            return;
+        }
+    }
+    runs.push((first, count));
+}
+
+// Both inputs are sorted, so merge in linear time rather than sorting all
+// the individual records. Each record reaches the mirroring path once.
+fn merge_copy_ranges(slots: Vec<(u32, u32)>, ranges: BTreeMap<u32, u32>) -> Vec<(u32, u32)> {
+    if ranges.is_empty() { return slots; }
+    let mut a = slots.into_iter().peekable();
+    let mut b = ranges.into_iter().map(|(first, end)| (first, end - first)).peekable();
+    let mut out = Vec::new();
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        let (first, count) = if x.0 <= y.0 { a.next().unwrap() } else { b.next().unwrap() };
+        push_run(&mut out, first, count);
+    }
+    for (first, count) in a.chain(b) {
+        push_run(&mut out, first, count);
+    }
+    out
+}
+
+// The range publication optimization is opt-in until validated on hardware.
+// The exact original per-slot notification path remains available.
+fn copy_ranges_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DESCRIPTOR_COPY_RANGES").is_ok_and(|v| v == "1"))
+}
+
+fn copy_span(start: u64, len: u64, to: u64, n: usize) -> Option<(u32, u32)> {
+    if n == 0 { return None; }
+    let lo = to.max(start);
+    let hi = to.saturating_add(n as u64).min(start.saturating_add(len));
+    (lo < hi).then(|| (((lo - start) / 32) as u32, ((hi - 1 - start) / 32 + 1) as u32))
 }
 
 /// The marked slots of the heap at `start`, each mark cleared, as runs of
@@ -182,8 +251,9 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let began = std::time::Instant::now();
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let a = adopted.as_ref().filter(|a| a.start == start)?;
+    // Drain before scanning: later publications remain pending for the next take.
+    let ranges = std::mem::take(&mut *a.copy_ranges.lock().unwrap_or_else(|e| e.into_inner()));
     let mut runs: Vec<(u32, u32)> = Vec::new();
-    let mut n = 0u64;
     for (c, chunk) in a.chunks.iter().enumerate() {
         if chunk.load(Relaxed) == 0 {
             continue;
@@ -196,13 +266,11 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
                 continue;
             }
             let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
-            }
+            push_run(&mut runs, index, 1);
         }
     }
+    let runs = merge_copy_ranges(runs, ranges);
+    let n: u64 = runs.iter().map(|&(_, count)| u64::from(count)).sum();
     TAKEN[0].fetch_add(n, Relaxed);
     TAKEN[1].fetch_add(1, Relaxed);
     TAKEN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -375,40 +443,35 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
     let len = MARKS.len.load(Acquire);
-    if len != 0 && n >= 4 {
-        let start = MARKS.start.load(Relaxed);
-        let (lo, hi) = ((to as u64).max(start), (to as u64 + n as u64).min(start + len));
-        if lo < hi {
+    if len == 0 || n == 0 { return out; }
+    let start = MARKS.start.load(Relaxed);
+    if copy_span(start, len, to as u64, n).is_none() { return out; }
+    // Hold adoption stable until the notification is published. Only take
+    // this lock for a copy that may touch the marked heap.
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = adopted.as_ref() {
+        if let Some((first, end)) = copy_span(a.start, a.count as u64 * 32, to as u64, n) {
             COPIES[0].fetch_add(1, Relaxed);
-            // Each slot the copy wrote any byte of, whatever it holds now:
-            // a copy of a record's middle or end changes it as well, and a
-            // view overwritten by a record of another kind must be made
-            // again too. (Only slots whose first word lay in the copy and
-            // read as a view's were marked: 7,713 copies into the heap a
-            // frame and none marked in run 050755, while the fallback found
-            // ~300 view records a frame no mark told of, most last written
-            // by the runtime's memcpy; models stretched and things flickered
-            // until the fallback came round.)
-            let first = (lo - start) / 32;
-            let last = (hi - 1 - start) / 32;
-            for slot in first..=last {
-                mark_slot(slot as usize);
+            if copy_ranges_on() && end - first > 4 {
+                // Publication follows the completed copy; the mutex provides
+                // release/acquire ordering for the range consumer.
+                let mut ranges = a.copy_ranges.lock().unwrap_or_else(|e| e.into_inner());
+                insert_range(&mut ranges, first, end);
+                COPY_RANGE_CALLS.fetch_add(1, Relaxed);
+            } else {
+                // Tiny copies retain the cheap bitmap path, using stable maps.
+                for slot in first as usize..end as usize {
+                    a.slots[slot].store(1, Release);
+                    a.chunks[slot / CHUNK].store(1, Release);
+                }
             }
-            COPIES[1].fetch_add(last - first + 1, Relaxed);
+            COPIES[1].fetch_add(u64::from(end - first), Relaxed);
         }
     }
     out
 }
 
-/// Marks slot `slot` of the marked heap (in it: checked by the caller).
-#[inline]
-fn mark_slot(slot: usize) {
-    // SAFETY: the maps are leaked, as long as the length says.
-    unsafe {
-        (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        (*MARKS.chunks.load(Relaxed).add(slot / CHUNK)).store(1, Release);
-    }
-}
+static COPY_RANGE_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Our own calls' marks since the last line.
 static MARKED_BY_US: AtomicU64 = AtomicU64::new(0);
@@ -435,6 +498,7 @@ pub(crate) fn line(frames: f64) {
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
+    let range_calls = COPY_RANGE_CALLS.swap(0, Relaxed);
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
@@ -450,7 +514,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked ({:.0} range publications); fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -459,6 +523,7 @@ pub(crate) fn line(frames: f64) {
         ns as f64 / 1e6 / frames,
         copies[0] as f64 / frames,
         copies[1] as f64 / frames,
+        range_calls as f64 / frames,
         pages as f64 / frames,
         missed as f64 / frames,
         tabled as f64 / frames,
@@ -476,6 +541,48 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_ranges_merge_with_bitmap_marks_without_duplicates() {
+        let mut r = BTreeMap::new();
+        insert_range(&mut r, 500, 3000);
+        insert_range(&mut r, 2800, 4001);
+        insert_range(&mut r, 4001, 4002);
+        insert_range(&mut r, 100, 110);
+        insert_range(&mut r, 510, 520);
+        assert_eq!(r.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), [(100, 110), (500, 4002)]);
+        assert_eq!(merge_copy_ranges(vec![(99, 2), (110, 1), (499, 2), (4002, 1), (5000, 1)], r),
+            [(99, 12), (499, 3504), (5000, 1)]);
+    }
+
+    #[test]
+    fn copy_span_includes_partial_records_and_clips_to_heap() {
+        assert_eq!(copy_span(1024, 128, 1023, 2), Some((0, 1)));
+        assert_eq!(copy_span(1024, 128, 1055, 2), Some((0, 2)));
+        assert_eq!(copy_span(1024, 128, 1151, 100), Some((3, 4)));
+        assert_eq!(copy_span(1024, 128, 1152, 1), None);
+        assert_eq!(copy_span(1024, 128, 1024, 0), None);
+    }
+
+    #[test]
+    fn copy_range_union_matches_bitmap_for_overlapping_writes() {
+        let mut r = BTreeMap::new();
+        let mut expected = [false; 4096];
+        let mut seed = 7u32;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let first = seed % 4096;
+            let end = (first + 1 + (seed >> 16) % 97).min(4096);
+            insert_range(&mut r, first, end);
+            expected[first as usize..end as usize].fill(true);
+        }
+        let mut actual = [false; 4096];
+        for (first, count) in merge_copy_ranges(Vec::new(), r) {
+            assert!(actual[first as usize..(first + count) as usize].iter().all(|v| !v));
+            actual[first as usize..(first + count) as usize].fill(true);
+        }
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {
@@ -511,6 +618,17 @@ mod tests {
         mark(start - 32);
         mark(start + 1000 * 32);
         assert_eq!(take(start).unwrap(), [(5, 2), (300, 1), (999, 1)]);
+        assert_eq!(take(start).unwrap(), []);
+        {
+            let a = ADOPTED.read().unwrap();
+            let a = a.as_ref().unwrap();
+            insert_range(&mut a.copy_ranges.lock().unwrap(), 10, 20);
+            insert_range(&mut a.copy_ranges.lock().unwrap(), 18, 30);
+            assert!(marked(a, 21));
+            assert!(!marked(a, 30));
+        }
+        mark(start + 30 * 32);
+        assert_eq!(take(start).unwrap(), [(10, 21)]);
         assert_eq!(take(start).unwrap(), []);
         assert!(take(start + 32).is_none());
         let_go(start);
