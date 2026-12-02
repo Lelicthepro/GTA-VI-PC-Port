@@ -177,13 +177,17 @@ def distribution(times):
 def presents(path, pid, duration, swapchain=None):
     with path.open(newline="", encoding="utf-8-sig") as file:
         csv_rows = csv.DictReader(file)
-        needed = {"ProcessID", "SwapChainAddress", "Runtime", "TimeInSeconds", "Dropped", "MsBetweenPresents"}
-        if not needed.issubset(csv_rows.fieldnames or ()):
+        # PresentMon 2.x writes "msBetweenPresents" in v1 mode;
+        # older exporters have used "MsBetweenPresents".
+        headers = {name.casefold(): name for name in csv_rows.fieldnames or ()}
+        needed = {"processid", "swapchainaddress", "runtime", "timeinseconds", "dropped", "msbetweenpresents"}
+        if not needed.issubset(headers):
             raise ValueError("PresentMon CSV must use v1 metrics with display tracking")
         chains = {}
-        for row in csv_rows:
-            if row["ProcessID"] == str(pid) and row["Runtime"].casefold() == "dxgi":
-                chains.setdefault(row["SwapChainAddress"], []).append(row)
+        for record in csv_rows:
+            row = {name: record[headers[name]] for name in needed}
+            if row["processid"] == str(pid) and row["runtime"].casefold() == "dxgi":
+                chains.setdefault(row["swapchainaddress"], []).append(row)
     if not chains:
         raise ValueError("No DXGI presents captured for the launched PID")
     if swapchain is None:
@@ -194,7 +198,7 @@ def presents(path, pid, duration, swapchain=None):
     if swapchain not in chains:
         raise ValueError(f"Swap chain {swapchain} not in CSV")
     rows = chains[swapchain]
-    timestamps = [float(row["TimeInSeconds"]) for row in rows]
+    timestamps = [float(row["timeinseconds"]) for row in rows]
     if any(not math.isfinite(t) for t in timestamps) or any(b <= a for a, b in itertools.pairwise(timestamps)):
         raise ValueError("Invalid or non-monotone present timestamps")
     coverage = timestamps[-1] - timestamps[0]
@@ -202,16 +206,16 @@ def presents(path, pid, duration, swapchain=None):
         raise ValueError(f"Incomplete or unexpected capture duration: {coverage:.1f} s")
     # The first row can refer to an interval beginning before ETW recording.
     # Dropped presents are retained here and tabulated separately.
-    times = [float(row["MsBetweenPresents"]) for row in rows[1:]]
+    times = [float(row["msbetweenpresents"]) for row in rows[1:]]
     if any(not math.isfinite(t) or t <= 0 for t in times):
         raise ValueError("Invalid frametime in the selected swap chain")
-    if any(row["Dropped"] not in ("0", "1") for row in rows):
+    if any(row["dropped"] not in ("0", "1") for row in rows):
         raise ValueError("Invalid drop flag in the selected swap chain")
     if not math.isclose(sum(times) / 1000, coverage, rel_tol=0.01, abs_tol=0.05):
         raise ValueError("Present intervals and captured timestamps disagree")
     return dict(distribution(times), coverage_s=coverage, swapchain=swapchain,
                 chain_counts={key: len(samples) for key, samples in chains.items()},
-                dropped_presents=sum(row["Dropped"] == "1" for row in rows))
+                dropped_presents=sum(row["dropped"] == "1" for row in rows))
 
 
 def log_metrics(text):

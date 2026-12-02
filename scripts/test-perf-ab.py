@@ -19,11 +19,11 @@ class PresentTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.csv = Path(directory.name) / "presents.csv"
 
-    def write(self, records):
+    def write(self, records, interval="msBetweenPresents"):
         with self.csv.open("w", newline="", encoding="utf-8-sig") as file:
             csv_writer = csv.writer(file)
             csv_writer.writerow(["ProcessID", "SwapChainAddress", "Runtime", "TimeInSeconds",
-                                 "Dropped", "MsBetweenPresents"])
+                                 "Dropped", interval])
             csv_writer.writerows(records)
 
     def test_selects_dxgi_pid_and_includes_dropped_intervals(self):
@@ -44,7 +44,7 @@ class PresentTests(unittest.TestCase):
     def test_reports_ambiguous_swapchains(self):
         records = [(42, addr, "DXGI", i / 10, 0, 100)
                    for addr in ("a", "b") for i in range(10)]
-        self.write(records)
+        self.write(records, interval="MsBetweenPresents")
         with self.assertRaisesRegex(ValueError, "Multiple substantial swap chains"):
             perf_ab.presents(self.csv, 42, 1)
         self.assertEqual(perf_ab.presents(self.csv, 42, 1, swapchain="b")["swapchain"], "b")
